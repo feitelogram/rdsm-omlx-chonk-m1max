@@ -1,0 +1,293 @@
+[build-system]
+requires = [
+    "setuptools>=61.0",
+    "wheel",
+    "cmake>=3.27",
+    # Pin nanobind to match the ABI version MLX 0.32.5 was built with
+    # (MLX pins nanobind v3.1.0 via FetchContent in its CMakeLists.txt).
+    # A mismatched nanobind isolates the `mlx` NB_DOMAIN, so custom kernel
+    # extensions (omlx.custom_kernels.*) reject every mlx.core.array at the
+    # type caster with `incompatible function arguments`.
+    "nanobind==3.1.0",
+    "mlx==0.32.5",
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omlx"
+dynamic = ["version"]
+description = "LLM inference server, optimized for your Mac"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11,<3.14"
+authors = [
+    {name = "omlx contributors"}
+]
+keywords = ["llm", "mlx", "apple-silicon", "vllm", "inference", "transformers"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    # Vanilla MLX v0.32.5; optional custom kernels live under
+    # omlx.custom_kernels.* when built for release. The bundled kernel
+    # binaries are ABI-coupled to this exact mlx version — bumping the pin
+    # requires rebuilding them (OMLX_WITH_CUSTOM_KERNEL=1 setup.py build_ext).
+    "mlx==0.32.5",
+    # mlx-lm main after 0.32.2. setuptools-scm reports it as 0.32.3.devN.
+    "mlx-lm @ git+https://github.com/ml-explore/mlx-lm@0d4d3d04f8ab7ce4a51e7209e8615755a48ba94d",
+    # regex for mlx-lm's Gemma 4 tool parser (uses recursive patterns)
+    "regex",
+    # mlx-embeddings from latest commit (32981fa)
+    "mlx-embeddings @ git+https://github.com/Blaizzy/mlx-embeddings@32981fa4e8064ed664b52071789dd18271fe4206",
+    # mlx-vlm custom processors bypass HF AutoProcessor, so torch is not required
+    # The mlx-lm pin above includes the NewlineTokenizer registration fix
+    # required by transformers 5.13+. mlx-vlm requires the 5.14 processor API.
+    "transformers>=5.25.0,<5.26",
+    # transformers 5.x's tokenization_mistral_common module imports
+    # ReasoningEffort from mistral_common (added in 1.10). The audio extras
+    # transitively pull mistral-common via mlx-audio[stt], which historically
+    # resolved to 1.9.x and broke WhisperProcessor.from_pretrained() with a
+    # silent "Processor not found" on every Whisper model. Pinning the
+    # minimum here ensures resolution lands on a compatible version even
+    # without the audio extra installed.
+    # See pmarreck/omlx#1 for full repro and root cause.
+    "mistral-common>=1.10",
+    "tokenizers>=0.19.0",
+    # The admin downloader calls snapshot_download(dry_run=True) (1.0.0+)
+    # and cancels xet transfers via utils._xet.abort_xet_session, which was
+    # added in 1.19.0 together with the session-based xet download path
+    # (and drags in hf-xet>=1.5.1). Declare the floor directly instead of
+    # leaning on transformers' transitive hub requirement.
+    "huggingface-hub>=1.19.0",
+    "numpy>=1.24.0,<2.4",
+    "tqdm>=4.66.0",
+    "pyyaml>=6.0",
+    "itsdangerous>=2.0",
+    # transformers 5.22.2 refuses to render chat templates with older jinja2.
+    "jinja2>=3.1.6",
+    # mlx-lm 0.31.3 imports rich from mlx_lm.cli_ui for chat/lora entrypoints.
+    "rich>=13.0.0",
+    "sentencepiece",
+    "tiktoken",
+    "protobuf",
+    "requests>=2.28.0",
+    # OpenAI-compatible external endpoint client for admin benchmarks.
+    # Already a transitive dep via huggingface-hub; pinned direct so
+    # omlx.admin.external_api can import it unconditionally at module top.
+    "httpx>=0.27.0,<1",
+    # SOCKS proxy support (used by httpx via huggingface-hub)
+    "socksio>=1.0.0",
+    # DuckDuckGo backend for the chat web_search tool. Pinned to 9.14.1:
+    # the last release inside packaging/venvstacks.toml's exclude-newer
+    # cutoff (2026-04-23), and the last with the minimal dep tree
+    # (click/primp/lxml only; 9.14.2+ adds fake-useragent and httpx
+    # extras). Bump together with the cutoff.
+    "ddgs==9.16.1",
+    "tabulate>=0.9.0",
+    # Resource monitoring
+    "psutil>=5.9.0",
+    # Native process title support (shows as omlx-server instead of python)
+    "setproctitle>=1.3.3",
+    # Server
+    "fastapi>=0.108.0",
+    "uvicorn>=0.23.0",
+    # python-multipart is needed by audio_routes.py (File/Form uploads), which
+    # server.py unconditionally imports regardless of the [audio] extra.
+    "python-multipart>=0.0.5",
+    # JSON Schema validation for structured output
+    "jsonschema>=4.0.0",
+    # Harmony format parser for gpt-oss models
+    "openai-harmony",
+    # Cohere Command/Cohere2 output parser for reasoning and tool calls
+    "cohere_melody>=0.9.0",
+    # mlx-vlm from commit 36494b4 (v0.8.1). oMLX model implementations remain registered
+    # by their pre-load patches.
+    "mlx-vlm @ git+https://github.com/Neywa-Labs/mlx-vlm@36494b42c7676081aa3c14878b3175b90c2fedf4",
+    # mlx-vlm requires mlx-audio>=0.6.2 in the shared runtime.
+    "mlx-audio @ git+https://github.com/Neywa-Labs/mlx-audio@a6fd88e302b25cbb65bba75fa95b62f9fe431e56",
+    "Pillow>=9.0.0",
+    "markitdown[pdf,docx,pptx]==0.1.9",
+    # lxml: 6.2.0 stops passing nsmap to BeautifulSoup's parser target, so markitdown fails on every DOCX
+    "lxml!=6.2.0",
+]
+
+[project.optional-dependencies]
+grammar = [
+    # Grammar-constrained decoding for structured output (requires torch ~2GB)
+    # Keep this native pair aligned with omlx/_torch_stub.py and the DMG
+    # build. xgrammar 0.2.3 crashes at import with apache-tvm-ffi 0.1.13
+    # on macOS arm64, so an open-ended resolver can break Homebrew installs
+    # without any oMLX source change (#2428).
+    "xgrammar==0.2.9",
+    "apache-tvm-ffi==0.1.11",
+]
+mcp = [
+    "mcp>=2.0.0,<3",
+]
+transformers = [
+    "torch==2.15.0",
+]
+cluster = [
+    # mDNS advertise/browse for cluster peer discovery (_omlx._tcp.local.).
+    # Pure-Python; works in launchd agents. Absence disables mDNS only — the
+    # IPv6 multicast fallback, manual peer add, and Tailscale paths keep
+    # working (see omlx/cluster/discovery.py).
+    "zeroconf>=0.131.0",
+]
+modelscope = [
+    "modelscope>=1.28.0",
+]
+audio = [
+    # mlx-audio from commit (a6fd88e, v0.6.11) with tts/stt/sts extras
+    "mlx-audio[tts,stt,sts] @ git+https://github.com/Neywa-Labs/mlx-audio@a6fd88e302b25cbb65bba75fa95b62f9fe431e56",
+    # Keep dependencies for existing audio models removed from upstream extras.
+    "cn2an>=0.5.24",
+    "espeakng-loader>=0.2.4",
+    "jieba>=0.42.1",
+    "librosa==0.11.0",
+    "misaki>=0.9.4",
+    "num2words>=0.5.14",
+    "numba>=0.60.0",
+    "ordered-set>=4.1.0",
+    "phonemizer-fork>=3.3.2",
+    "pyloudnorm>=0.2.0",
+    "pypinyin>=0.55.0",
+    "spacy>=3.8.4",
+    # WebSocket protocol impl for uvicorn (realtime STT endpoint). Pure
+    # python; uvicorn's ws="auto" picks it up when installed.
+    "wsproto==1.2.0",
+]
+paroquant = [
+    # ParoQuant runtime loader for paroquant-quantized models. Installed
+    # with --no-deps semantics here because the official [mlx] extra pulls
+    # torchvision, which the load path doesn't actually use (verified end
+    # to end on 0.1.14). The DMG build installs the same pin via build.py.
+    "paroquant==0.1.16; python_version >= '3.11'",
+]
+# Internal extra consumed by packaging/build.py to populate the
+# venvstacks mlx-base layer's requirements list. Listed here as the
+# single source of truth so the layer-template venvstacks.toml stays
+# version-free. End-users don't `pip install omlx[bundle]`; this is for
+# the macOS .app build pipeline.
+#
+# Audio runtime dependencies are explicit because build.py installs the audio wheel
+# separately with --no-deps after the shared layer resolves.
+bundle = [
+    "mcp>=2.0.0,<3",
+    "modelscope>=1.28.0",
+    # mlx-audio[tts,stt,sts] transitives:
+    "scipy>=1.11.0",
+    "librosa>=0.10.0",
+    "miniaudio>=1.59",
+    "numba>=0.59.0",
+    "pyloudnorm>=0.1.0",
+    "sounddevice>=0.4.6",
+    "misaki>=0.9.4",
+    "cn2an>=0.5.24",
+    "jieba>=0.42.1",
+    "ordered-set>=4.1.0",
+    "pypinyin>=0.55.0",
+    "num2words>=0.5.14",
+    "spacy>=3.8.4",
+    "phonemizer-fork>=3.3.2",
+    "espeakng-loader>=0.2.4",
+    "webrtcvad>=2.0.10",
+    "zstandard>=0.23.0",
+    # [audio] extra on top of pyproject's plain mistral-common>=1.10
+    "mistral-common[audio]>=1.10",
+    # realtime STT WebSocket endpoint
+    "wsproto==1.2.0",
+    # [cluster] mDNS, which finds the NVIDIA prefill helpers; the newest
+    # release before the exclude-newer date in packaging/venvstacks.toml.
+    "zeroconf==0.148.0",
+]
+
+# PEP 735 development dependencies — installed by uv sync or pip install --group dev.
+[dependency-groups]
+dev = [
+    # pytest 9.2 ignores xdist 3.8's loadgroup node id suffix (see ci.yml).
+    "pytest>=7.0.0,<9.2",
+    "pytest-asyncio>=0.21.0",
+    "pytest-xdist>=3.8",
+    "black>=23.0.0",
+    "ruff>=0.1.0",
+    "mypy>=1.0.0",
+    "mcp>=2.0.0,<3",
+    "venvstacks>=0.7.0",
+    "pbs-installer>=2026.10.26",
+    # The torch-stub smoke test (tests/test_torch_stub.py) gates
+    # xgrammar / tvm-ffi version bumps. It skips when these aren't
+    # importable, which silently hides regressions — install no-deps
+    # in the dev environment so the test actually runs.
+    "xgrammar==0.2.9",
+    "apache-tvm-ffi==0.1.11",
+]
+
+[project.urls]
+Homepage = "https://github.com/jundot/omlx"
+Documentation = "https://github.com/jundot/omlx#readme"
+Repository = "https://github.com/jundot/omlx"
+
+[project.scripts]
+omlx = "omlx.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "omlx._version.__version__"}
+
+[tool.setuptools.packages.find]
+# omlx_web ships in the same wheel. Without apps/ the wheel is API-only.
+where = [".", "apps/omlx-web"]
+include = ["omlx*"]
+
+[tool.setuptools.package-data]
+"omlx" = [
+    "oq_calibration_data.json",
+    "oqe_calibration_data.json",
+    "oqe_refine_calibration_data.json",
+]
+"omlx.admin" = ["bench_corpora/*"]
+"omlx_web" = ["templates/**/*.html", "static/**/*", "i18n/*.json"]
+"omlx.eval" = ["data/*.jsonl"]
+"omlx.patches.deepseek_v41" = ["LICENSE"]
+"omlx.patches.minicpm5_moe" = ["vendor/LICENSE"]
+"omlx.custom_kernels.attention" = ["*.metallib", "*.so"]
+"omlx.custom_kernels.lowbit" = ["*.metallib", "*.so"]
+"omlx.custom_kernels.oqh" = ["*.metallib", "*.so"]
+"omlx.custom_kernels.quant_matmul" = ["*.metallib", "*.so"]
+"omlx.custom_kernels.sparse_index" = ["*.metallib", "*.so"]
+
+[tool.uv]
+# mlx and mlx-lm are git-pinned; override transitive pins
+# so dependency resolution retains the selected runtime versions.
+override-dependencies = [
+    "mlx==0.32.5",
+    "mlx-lm @ git+https://github.com/ml-explore/mlx-lm@0d4d3d04f8ab7ce4a51e7209e8615755a48ba94d",
+]
+
+[tool.black]
+line-length = 88
+target-version = ["py311", "py312", "py313"]
+
+[tool.ruff]
+line-length = 88
+select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
+ignore = ["E501", "B905"]
+# Vendored upstream files (mlx-vlm copies under patches) keep their
+# original formatting for pin-bump diffability.
+extend-exclude = ["omlx/patches/*/vendor"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
