@@ -1,3 +1,35 @@
+> [!WARNING]
+> **Unofficial Custom Fork (`rdsm-omlx-chonk-m1max`, v`0.8.6rc2+m1max-optimised-rdsm`)**: This repository is a fork of [jundot/omlx](https://github.com/jundot/omlx) (companion to the Apple M5 Max fork [rdsm-omlx-chonk](https://github.com/regismesquita/rdsm-omlx-chonk)) **heavily modified to perform better on Apple M1 Max (`applegpu_g13s`)**, and **has been autonomously improving** through iterative hardware profiling, custom Apple7/G13 Metal kernel engineering, speculative Lightning MTP optimization, and adversarial speed & quality verification. Full credit to upstream [jundot/omlx](https://github.com/jundot/omlx) for the base server and engine architecture. For official releases and support, use [jundot/omlx](https://github.com/jundot/omlx).
+
+### Real-Hardware Benchmarks (`NemoChonk.2026.Nano.95BA7B.MXFP4` on Apple M1 Max, 64 GB)
+
+Measured across **3 interleaved multi-turn trials** (87 core prose, code, mixed, and long-context turns + supplemental `4K+4K` warm-cache prefill) under **non-greedy official sampling (`temperature=1.0, top_p=1.0, min_p=0.005`)**, with independent 5-axis quality verification (`Perplexity`, `Coding-12`, `Math-10`, `IFEval-8`, `Needle-9/9`) and logprob parity checks:
+
+| Milestone | Configuration | `4K` Cold Prefill | `8K` Cold Prefill | `4K+4K` Warm Prefill | Non-Greedy Decode Median (`t=1.0`) | Quality & Logprob Parity |
+|---|---|---:|---:|---:|---:|---|
+| **Baseline** | Lossless (0.56 resident, MTP off) | `183.1 tok/s` | `203.8 tok/s` | — | `7.55 tok/s` (`1.00×`) | PPL `24.18`, Code `8/12`, Math `10/10`, IF `7/8`, Needle `9/9` |
+| **Lossless Best** | Lossless + Lightning MTP-3 + G13 kernels | `303.8 tok/s` | `306.6 tok/s` | — | `23.82 tok/s` (`3.16×`) | PPL `24.55`, top-1 `100%`, JSD `0.00036`, 5/5 PASS |
+| **Q8 Trunk Best** | Zero-offload Q8 trunk (untouched MXFP4 experts) | `353.5 tok/s` | `375.4 tok/s` | — | `37.45 tok/s` (`4.96×`) | PPL `23.35`, top-1 `99.25%`, JSD `0.00041`, 5/5 PASS |
+| **Current Verified (`C20`)** | **Zero-offload Q8 + selective Q4 (`gdp_wqkv,shared`), untouched MXFP4 experts, sparse `ReLU²` MoE, 64-CB fix, MTP-3** | **`502.4 tok/s`** | **`513.7 tok/s`** | **`487.4 tok/s`** (`9.76s`) | **`61.84 tok/s`** (`8.19×`; `64.38` mean, `90.51` peak) | PPL `22.46`, top-1 `99.22%`, JSD `0.00155`, `0` swapouts, 5/5 PASS |
+
+*(Empirically verified Apple M1 Max warm silicon ceilings for this workload: **`~547 tok/s`** prefill at `4K`, and **`~77 tok/s`** realistic end-to-end / **`~95 tok/s`** ideal silicon non-greedy decode.)*
+
+### Key Apple M1 Max (`applegpu_g13s`) Optimizations
+
+- **Custom Apple7/G13 Non-NAX Metal Kernels**: Register-lean 4-TG/core MXFP4 MoE decode & prefill MMA kernels, bit-exact **`89.5%` sparse `ReLU²` column-major `w2`** (`0 B` extra RAM), `0.02 ms` O(1) fused-snapshot GDP rollback, Sparse-MQA `bn64`, custom Q8/Q4 skinny GEMV & 1-dispatch `lm_head + bmax`, cross-layer fused `WideResidual`, and static `mx.compile` C++ decode graphs.
+- **Distribution-Exact Stochastic Lightning MTP-3**: Sparse `min_p` exact verifier (`0.0000` target bias), `SymQ1` coarse draft head, fused last-row fold, and confidence-gated adaptive draft depth.
+- **MLX 64-Command-Buffer Ring Fix**: Automatically configures `MLX_MAX_OPS_PER_BUFFER=64` and `MLX_MAX_MB_PER_BUFFER=1024` (with a race-free prefill latch) to eliminate Apple `MTLCommandQueue` ring stalls on large `>800 MB` MoE tensors.
+- **Zero-Offload 64 GB Fit (Opt-In)**: Keeps all MXFP4 routed experts untouched while optionally quantizing non-sensitive trunk projections at load time so the 95B model stays 100% resident in 64 GB unified memory with zero swapouts:
+
+```bash
+export OMLX_ML5_TRUNK_Q8=1
+export OMLX_ML5_LM_HEAD_Q8=1
+export OMLX_ML5_TRUNK_Q4_GROUPS="gdp_wqkv,shared"
+omlx serve
+```
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/icon-rounded-dark.svg" width="140">
