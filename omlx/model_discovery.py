@@ -1210,6 +1210,10 @@ _VISION_WEIGHT_PREFIXES = (
     "model.vision_model.",
     "multi_modal_projector.",
     "model.multi_modal_projector.",
+    "vision_encoder.",
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+    "vision_language_adapter.",
 )
 
 _SAFETENSORS_DTYPE_BYTES = {

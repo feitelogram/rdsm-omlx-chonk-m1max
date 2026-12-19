@@ -23,6 +23,11 @@ if sys.platform == "darwin":
     os.environ.setdefault("AGX_RELAX_CDM_CTXSTORE_TIMEOUT", "1")
     # macOS: unwires an idle process's GPU memory unless MLX renews its residency.
     os.environ.setdefault("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "1000")
+    # Wave 15 (#276/#278/#283): Avoid overflowing Apple's 64-CB MTLCommandQueue
+    # ring on large MoE models whose weight tensors (>800 MB) exceed MLX's 50 MB
+    # default. Wide prefill scopes dynamically revert MB -> 50 via mx.config.update.
+    os.environ.setdefault("MLX_MAX_OPS_PER_BUFFER", "64")
+    os.environ.setdefault("MLX_MAX_MB_PER_BUFFER", "1024")
 
 _LAZY = {
     "Request": "omlx.request",

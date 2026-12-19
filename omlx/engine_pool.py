@@ -18,6 +18,7 @@ import copy
 import gc
 import json
 import logging
+import os
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
@@ -681,6 +682,29 @@ class EnginePool:
             and getattr(runtime_settings, "skip_vision_encoder", False)
         ):
             base = min(base, entry.text_only_size)
+        if entry.config_model_type == "mistral_large5" and base > 20 * (1024**3):
+            ml5_saved = 0
+            if (Path(entry.model_path) / "params.json").exists():
+                # Raw release binds PagedEmbedding (tok_embeddings 1.50 GiB -> 96 MiB LRU).
+                ml5_saved += 1_509_949_440
+            if os.environ.get("OMLX_ML5_TRUNK_Q8", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            ):
+                # Track 2A affine Q8(gs=64) bulk trunk (6.19 -> 3.29 GiB).
+                ml5_saved += 3_116_000_000
+                if os.environ.get("OMLX_ML5_LM_HEAD_Q8", "1").strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                ):
+                    # Optional Q8(gs=64) lm_head (1.50 -> 0.80 GiB).
+                    ml5_saved += 754_974_720
+            if ml5_saved > 0:
+                base = max(0, base - int(ml5_saved * 1.05))
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
         if extra is None:
             # An enabled CPU path with unreadable geometry must not silently
@@ -737,6 +761,22 @@ class EnginePool:
                             ),
                         ),
                     )
+            elif entry.config_model_type == "mistral_large5":
+                from .patches.mistral_large5.moe_offload import (
+                    estimate_expert_savings as ml5_estimate_expert_savings,
+                )
+
+                base = max(
+                    0,
+                    base
+                    - ml5_estimate_expert_savings(
+                        entry.model_path,
+                        fraction,
+                        mtp_resident=bool(
+                            getattr(runtime_settings, "mtp_enabled", False)
+                        ),
+                    ),
+                )
             elif qwen4_estimate is None:
                 base = estimate_offload_admission_bytes(
                     entry.model_path,

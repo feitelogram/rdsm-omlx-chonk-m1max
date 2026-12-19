@@ -1,3 +1,4 @@
+import os
 # SPDX-License-Identifier: Apache-2.0
 """NoPE Sparse MQA and DSA Lightning Indexer for Mistral Large 5."""
 
@@ -12,6 +13,15 @@ from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
 from . import sparse_mqa_nax
 from .config import TextConfig
 from .kernels import indexer_scores_h4_d128
+from ._m1max_bf16_kernels import skinny_bf16_gemv
+from ._m1max_dsa_kernels import (
+    indexer_select_topk_chunked,
+    dsa_topk_indices_g13,
+    indexer_scores_non_nax_h4_d128,
+    project_dsa_qkv_ik_w_fused,
+    sparse_mqa_inplace,
+    supports_sparse_mqa_inplace,
+)
 
 _NATIVE_TOPK_SIZES = (512, 2048)
 _NAX_INDEXER_MIN_ROWS = 8
@@ -22,14 +32,16 @@ _SPARSE_MQA_BATCHED_ROWS = 64
 def _select_topk(scores: mx.array, topk: int) -> mx.array:
     if (
         mx.default_device() == mx.gpu
-        and index_fast.is_native_available()
         and topk in _NATIVE_TOPK_SIZES
         and scores.dtype in (mx.bfloat16, mx.float16)
     ):
-        idx = index_fast.dsa_topk_indices(
-            scores[:, None, :, :], topk, causal_valid_prefix=False
-        )
-        return idx[:, 0, :, :].astype(mx.int32)
+        if not is_nax_available():
+            return dsa_topk_indices_g13(scores, topk, causal_valid_prefix=False)
+        if index_fast.is_native_available():
+            idx = index_fast.dsa_topk_indices(
+                scores[:, None, :, :], topk, causal_valid_prefix=False
+            )
+            return idx[:, 0, :, :].astype(mx.int32)
     return mx.argpartition(-scores, kth=topk - 1, axis=-1)[..., :topk].astype(mx.int32)
 
 
@@ -91,6 +103,28 @@ class MistralLarge5Indexer(nn.Module):
         if (
             mx.default_device() == mx.gpu
             and mask_chunk is None
+            and head_dim == 128
+            and q_chunk.shape[2] == 4
+            and q_chunk.dtype == k.dtype
+            and q_chunk.dtype in (mx.bfloat16, mx.float16)
+        ):
+            use_native_topk = (
+                (not is_nax_available() or index_fast.is_native_available())
+                and self.index_topk in _NATIVE_TOPK_SIZES
+            )
+            return indexer_scores_non_nax_h4_d128(
+                q_chunk,
+                k,
+                w_chunk,
+                q_offset,
+                out_dtype=q_chunk.dtype if use_native_topk else mx.float32,
+                sentinel=-1e30 if use_native_topk else -float("inf"),
+            )
+
+        if (
+            False
+            and mx.default_device() == mx.gpu
+            and mask_chunk is None
             and lc < _NAX_INDEXER_MIN_ROWS
             and head_dim == 128
             and q_chunk.shape[2] == 4
@@ -144,13 +178,16 @@ class MistralLarge5Indexer(nn.Module):
         x: mx.array,
         mask: Any | None = None,
         cache: Any | None = None,
+        *,
+        precomputed_k: mx.array | None = None,
+        precomputed_w: mx.array | None = None,
     ) -> mx.array | None:
         batch, q_len, _ = x.shape
-        q = self.wq_b(self.q_input_norm(x)).reshape(
-            batch, q_len, self.n_heads, self.head_dim
+        k = (
+            precomputed_k
+            if precomputed_k is not None
+            else self.k_norm(self.wk(x)).reshape(batch, 1, q_len, self.head_dim)
         )
-        k = self.k_norm(self.wk(x)).reshape(batch, 1, q_len, self.head_dim)
-        weights = self.weights_proj(x).astype(mx.float32) * self.weights_scale
 
         if cache is not None:
             k, _ = cache.update_and_fetch(
@@ -161,27 +198,29 @@ class MistralLarge5Indexer(nn.Module):
         if self.index_topk >= kv_len:
             return None
 
+        q = self.wq_b(self.q_input_norm(x)).reshape(
+            batch, q_len, self.n_heads, self.head_dim
+        )
+        weights = (
+            precomputed_w
+            if precomputed_w is not None
+            else self.weights_proj(x).astype(mx.float32) * self.weights_scale
+        )
+
         offset = kv_len - q_len
         step = max_rows_per_call(kv_len)
-        picks: list[mx.array] = []
-        for lo in range(0, q_len, step):
-            hi = min(q_len, lo + step)
-            mask_chunk = (
-                mask[:, :, lo:hi, :]
-                if isinstance(mask, mx.array) and mask.ndim == 4
-                else None
-            )
-            scores = self._score_chunk(
-                q[:, lo:hi],
-                k,
-                weights[:, lo:hi],
-                offset + lo,
-                mask_chunk,
-            )
-            picks.append(_select_topk(scores, self.index_topk))
-            if hi < q_len:
-                mx.eval(picks[-1])
-        return picks[0] if len(picks) == 1 else mx.concatenate(picks, axis=1)
+        return indexer_select_topk_chunked(
+            q,
+            k,
+            weights,
+            offset,
+            topk=self.index_topk,
+            step=step,
+            score_fn=self._score_chunk,
+            select_fn=_select_topk,
+            mask=mask,
+            lagged_async=True,
+        )
 
 
 class MistralSparseMQAAttention(nn.Module):
@@ -237,6 +276,13 @@ class MistralSparseMQAAttention(nn.Module):
         topk_idx: mx.array,
         mask: Any | None,
     ) -> mx.array:
+        if (
+            mx.default_device() == mx.gpu
+            and not isinstance(mask, mx.array)
+            and supports_sparse_mqa_inplace(queries, keys, values, topk_idx)
+        ):
+            return sparse_mqa_inplace(queries, keys, values, topk_idx, self.scale)
+
         batch, _, q_len, _ = queries.shape
         kv_len = keys.shape[2]
 
@@ -323,19 +369,26 @@ class MistralSparseMQAAttention(nn.Module):
     ) -> tuple[mx.array, mx.array | None]:
         batch, q_len, _ = x.shape
 
-        qkv = self.qkv_proj(x)
-        queries, keys, values = mx.split(
-            qkv, [self.q_size, self.q_size + self.k_size], axis=-1
-        )
-        queries = queries.reshape(batch, q_len, self.num_heads, self.head_dim).transpose(
-            0, 2, 1, 3
-        )
-        keys = keys.reshape(batch, q_len, self.num_kv_heads, self.head_dim).transpose(
-            0, 2, 1, 3
-        )
-        values = values.reshape(
-            batch, q_len, self.num_kv_heads, self.v_head_dim
-        ).transpose(0, 2, 1, 3)
+        ik_normed = None
+        idx_weights = None
+        if not self.training and self.indexer is not None and x.dtype in (mx.bfloat16, mx.float16) and mx.default_device() == mx.gpu:
+            queries, keys, values, ik_normed, idx_weights = project_dsa_qkv_ik_w_fused(
+                self, x, skinny_linear_fn=skinny_bf16_gemv
+            )
+        else:
+            qkv = self.qkv_proj(x)
+            queries, keys, values = mx.split(
+                qkv, [self.q_size, self.q_size + self.k_size], axis=-1
+            )
+            queries = queries.reshape(
+                batch, q_len, self.num_heads, self.head_dim
+            ).transpose(0, 2, 1, 3)
+            keys = keys.reshape(
+                batch, q_len, self.num_kv_heads, self.head_dim
+            ).transpose(0, 2, 1, 3)
+            values = values.reshape(
+                batch, q_len, self.num_kv_heads, self.v_head_dim
+            ).transpose(0, 2, 1, 3)
 
         kv_cache = cache[0] if (cache is not None and self.indexer is not None) else cache
         idx_cache = cache[1] if (cache is not None and self.indexer is not None) else None
@@ -345,9 +398,35 @@ class MistralSparseMQAAttention(nn.Module):
 
         topk_idx = shared_topk_idx
         if self.indexer is not None:
-            topk_idx = self.indexer(x, mask=mask, cache=idx_cache)
+            topk_idx = self.indexer(
+                x,
+                mask=mask,
+                cache=idx_cache,
+                precomputed_k=ik_normed,
+                precomputed_w=idx_weights,
+            )
 
         if topk_idx is not None:
+            if (
+                mx.default_device() == mx.gpu
+                and not isinstance(mask, mx.array)
+                and supports_sparse_mqa_inplace(queries, keys, values, topk_idx)
+            ):
+                # W15-DSA-2: zero-transpose [B, L, 4096] output (-8 transposes/decode step,
+                # -21.9ms on 4K+4K Warm on M1 Max G13 with bn64_blhd!).
+                _smqa_var = os.environ.get("OMLX_M1MAX_SPARSE_MQA_VARIANT") or (
+                    "256t_ores" if q_len in (3, 4) else "bn64"
+                )
+                output = sparse_mqa_inplace(
+                    queries,
+                    keys,
+                    values,
+                    topk_idx,
+                    self.scale,
+                    variant=_smqa_var,
+                    out_layout="blhd",
+                )
+                return self.o_proj(output), topk_idx
             output = self._sparse_mqa(queries, keys, values, topk_idx, mask)
         else:
             output = mx.fast.scaled_dot_product_attention(

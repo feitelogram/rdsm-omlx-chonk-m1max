@@ -1452,7 +1452,7 @@ def moe_offload_caches(model) -> list:
 
 # A sized release gives up the smallest of these shares of every cache's
 # slots above its floor whose bytes cover the shortfall.
-_RELEASE_STEPS = (0.25, 0.5, 0.75, 1.0)
+_RELEASE_STEPS = (0.05, 0.10, 0.20, 0.40, 0.70, 1.0)
 
 
 def release_moe_offload_slots(caches, need_bytes=None, reclaim=None) -> int:

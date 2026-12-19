@@ -502,6 +502,23 @@ def create_streaming_detokenizer(
                 "Failed to create a byte-level Unlimited-OCR detokenizer."
             ) from exc
 
+    from .tekken_detokenizer import TekkenStreamingDetokenizer, find_tekken_json
+
+    tekken_file = find_tekken_json(tokenizer, model_path)
+    if tekken_file is not None:
+        try:
+            return _fresh_detokenizer(
+                tokenizer,
+                f"tekken:{tekken_file}",
+                lambda: TekkenStreamingDetokenizer.from_tekken_json(tekken_file),
+            )
+        except Exception as exc:
+            logger.debug(
+                "Failed to create TekkenStreamingDetokenizer from %s: %s",
+                tekken_file,
+                exc,
+            )
+
     has_existing_attr = True
     try:
         detokenizer = tokenizer.detokenizer

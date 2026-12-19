@@ -7,6 +7,8 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .config import TextConfig
+from ._m1max_bf16_kernels import skinny_bf16_gemv
+from ._m1max_gdp_kernels import gdp_attention_forward_fast
 from .kernels import rms_norm_gated_64
 
 _GDP_METAL_SOURCE = """
@@ -387,6 +389,15 @@ class MistralGDPAttention(nn.Module):
         cache: Any | None = None,
         gdn_sink: list[Any] | None = None,
     ) -> mx.array:
+        if not self.training and x.dtype in (mx.bfloat16, mx.float16) and mx.default_device() == mx.gpu:
+            return gdp_attention_forward_fast(
+                self,
+                x,
+                mask=mask,
+                cache=cache,
+                gdn_sink=gdn_sink,
+                skinny_linear_fn=skinny_bf16_gemv,
+            )
         batch, seq_len, _ = x.shape
 
         qkv_gate = self.wqkv_gate(x)

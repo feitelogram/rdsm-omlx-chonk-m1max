@@ -142,3 +142,8 @@ class Model(nn.Module):
                 v = v.transpose(0, 2, 3, 1)
             cleaned[k] = v
         return cleaned
+
+    def close(self) -> None:
+        plan = getattr(self, "_moe_offload_plan", None)
+        if plan is not None:
+            plan.close()

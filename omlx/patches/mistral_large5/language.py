@@ -3,6 +3,9 @@
 
 import logging
 import weakref
+from contextlib import contextmanager, nullcontext
+from functools import cache
+import threading
 from typing import Any
 
 import mlx.core as mx
@@ -16,6 +19,24 @@ from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
+from ._m1max_bf16_kernels import (
+    bf16_decode_head,
+    skinny_bf16_gemv,
+    wide_write_and_read_normed,
+)
+import os
+from ._m1max_gdp_kernels import rollback_gdp_cache_entry
+from ._m1max_dsa_compile import run_wide_residual_layers_dsa_compiled as run_wide_residual_layers_compiled
+from ._m1max_mtp_pipeline import prime_mtp_cache_and_last_hidden
+from ._m1max_mtp_fast import register_head_bmax
+from ._m1max_wideres_kernels import (
+    run_wide_residual_layers_fused,
+    wide_write_and_final_norm_v8,
+    wide_write_and_read2_normed_v8,
+    wide_write_and_read_normed_v8,
+)
+from ._m1max_q8_kernels import is_q8_affine_linear, q8_decode_head
+from ._m1max_moe_offload import hoisted_shortcut_moe_layer_forward
 from .kernels import affine_decode_head, wide_read2_rms_norm
 from .moe import (
     ClampedReLU2FeedForward,
@@ -31,6 +52,94 @@ logger = logging.getLogger(__name__)
 
 def _is_recurrent_cache(cache: Any) -> bool:
     return isinstance(cache, ArraysCache)
+
+
+
+
+# The server pins the MLX Metal allocator cache limit to total RAM (#300).
+# Wide prefill (T >= 64) produces odd-sized MoE batch intermediates across
+# 28 layers; bounding the pool inside a prefill scope prevents multi-GB
+# odd-buffer pileups from tripping soft memory pressure or poisoning
+# PrefillTransientTracker and wiping resident MoE offload slots.
+_PREFILL_CACHE_CAP = 1024 << 20
+_PREFILL_CACHE_SHARE = 32
+_prefill_cache_scope_lock = threading.Lock()
+_prefill_cache_scope_depth = 0
+_prefill_cache_scope_saved: int | None = None
+
+# Wave 16 (#297) race-free CB-config mode latch:
+# MLX CommandEncoder::needs_commit() reads MLX_MAX_MB_PER_BUFFER & MLX_MAX_OPS_PER_BUFFER
+# on the background eval thread! Flipping MB inside a short `with` block raced with
+# lazy tails (T=256..511, layers 38..39, prompt_priming mx.async_eval, lm_head).
+# Latching MB=50, OPS=50 on prefill (seq_len >= 64) and restoring decode MB/OPS on
+# decode/MTP steps (1 <= seq_len <= 16, AFTER prefill final mx.eval completes) keeps
+# 100% of prefill ops at MB=50, OPS=50 and 100% of decode ops at MB=1024 with ZERO race!
+_cb_latch_lock = threading.Lock()
+_cb_latch_inited = False
+_cb_decode_mb: int = 50
+_cb_decode_ops: int = 50
+_cb_prefill_latched = False
+
+
+def _latch_cb_mode(prefill: bool) -> None:
+    global _cb_latch_inited, _cb_decode_mb, _cb_decode_ops, _cb_prefill_latched
+    if _cb_latch_inited and (_cb_decode_mb <= 256 or _cb_prefill_latched == prefill):
+        return
+    with _cb_latch_lock:
+        _cfg = getattr(mx, "config", None)
+        if _cfg is None:
+            _cb_latch_inited = True
+            return
+        if not _cb_latch_inited:
+            try:
+                _cb_decode_mb = int(_cfg.get("MLX_MAX_MB_PER_BUFFER", 50))
+                _cb_decode_ops = int(_cfg.get("MLX_MAX_OPS_PER_BUFFER", 50))
+            except Exception:
+                _cb_decode_mb = 50
+                _cb_decode_ops = 50
+            _cb_latch_inited = True
+        if _cb_decode_mb <= 256 or _cb_prefill_latched == prefill:
+            return
+        try:
+            if prefill:
+                _cfg.update("MLX_MAX_MB_PER_BUFFER", 50)
+                if _cb_decode_ops != 50:
+                    _cfg.update("MLX_MAX_OPS_PER_BUFFER", 50)
+            else:
+                _cfg.update("MLX_MAX_MB_PER_BUFFER", _cb_decode_mb)
+                if _cb_decode_ops != 50:
+                    _cfg.update("MLX_MAX_OPS_PER_BUFFER", _cb_decode_ops)
+            _cb_prefill_latched = prefill
+        except Exception:
+            pass
+
+
+@cache
+def _prefill_cache_limit() -> int:
+    try:
+        info = mx.device_info()
+        ws = int(info.get("max_recommended_working_set_size") or info.get("memory_size") or (16 << 30))
+    except Exception:
+        ws = 16 << 30
+    return max(256 << 20, min(_PREFILL_CACHE_CAP, ws // _PREFILL_CACHE_SHARE))
+
+
+@contextmanager
+def _prefill_cache_scope():
+    """Bound the MLX Metal allocator pool during synced backpressure prefill (T>=512)."""
+    global _prefill_cache_scope_depth, _prefill_cache_scope_saved
+    with _prefill_cache_scope_lock:
+        if _prefill_cache_scope_depth == 0:
+            _prefill_cache_scope_saved = mx.set_cache_limit(_prefill_cache_limit())
+        _prefill_cache_scope_depth += 1
+    try:
+        yield
+    finally:
+        with _prefill_cache_scope_lock:
+            _prefill_cache_scope_depth -= 1
+            if _prefill_cache_scope_depth == 0:
+                if _prefill_cache_scope_saved is not None:
+                    mx.set_cache_limit(_prefill_cache_scope_saved)
 
 
 class MistralLarge5DecoderLayer(nn.Module):
@@ -133,6 +242,30 @@ class MistralLarge5DecoderLayer(nn.Module):
         return y
 
     def _forward(self, streams, mask, cache, shared_topk_idx, gdn_sink):
+        if isinstance(self.mlp, MistralLatentMoE) and hasattr(
+            self.mlp.switch_mlp, "prefetch_scope"
+        ):
+            assert self.ffn_wide_residual is not None
+            assert self.post_attention_layernorm is not None
+            return hoisted_shortcut_moe_layer_forward(
+                streams=streams,
+                attention_wide_residual=self.attention_wide_residual,
+                input_layernorm=self.input_layernorm,
+                self_attn=self.self_attn,
+                is_linear_attention=self.is_linear_attention,
+                ffn_wide_residual=self.ffn_wide_residual,
+                post_attention_layernorm=self.post_attention_layernorm,
+                mlp=self.mlp,
+                wide_read2_fn=wide_read2_rms_norm,
+                wide_write_and_read_fn=wide_write_and_read_normed,
+                skinny_linear_fn=skinny_bf16_gemv,
+                use_fused_router=True,
+                use_fused_tail=True,
+                mask=mask,
+                cache=cache,
+                shared_topk_idx=shared_topk_idx,
+                gdn_sink=gdn_sink,
+            )
         shortcut_in = None
         if isinstance(self.mlp, MistralLatentMoE):
             assert self.mlp.shortcut_wide_residual is not None
@@ -160,13 +293,18 @@ class MistralLarge5DecoderLayer(nn.Module):
                 mixer_in, mask=mask, cache=cache, shared_topk_idx=shared_topk_idx
             )
 
-        streams = self.attention_wide_residual.write(streams, mixer_out)
-
         if self.mlp is not None:
             assert self.ffn_wide_residual is not None
             assert self.post_attention_layernorm is not None
-            ffn_in = self.ffn_wide_residual.read_normed(
-                streams, self.post_attention_layernorm
+            streams, ffn_in = wide_write_and_read_normed(
+                streams,
+                mixer_out,
+                self.attention_wide_residual.write_logit,
+                self.attention_wide_residual.retention_logit,
+                self.attention_wide_residual.max_forget,
+                self.ffn_wide_residual.read_logit,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.eps,
             )
             if isinstance(self.mlp, MistralLatentMoE):
                 assert shortcut_in is not None
@@ -174,6 +312,8 @@ class MistralLarge5DecoderLayer(nn.Module):
             else:
                 ffn_out = self.mlp(ffn_in)
             streams = self.ffn_wide_residual.write(streams, ffn_out)
+        else:
+            streams = self.attention_wide_residual.write(streams, mixer_out)
 
         return streams, next_topk
 
@@ -237,16 +377,65 @@ class MistralLarge5Model(nn.Module):
             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
         )
 
-        shared_topk: mx.array | None = None
-        for layer, layer_cache in zip(self.layers, layer_caches):
-            mask = ssm_mask if layer.is_linear_attention else fa_mask
-            streams, shared_topk = layer(
-                streams,
-                mask=mask,
-                cache=layer_cache,
-                shared_topk_idx=shared_topk,
-                gdn_sink=gdn_sink,
-            )
+        prefill_backpressure = h.shape[1] >= 512
+        prefill_cache_scoped = prefill_backpressure
+        use_fused_wideres = (
+            not self.training
+            and mx.default_device() == mx.gpu
+            and h.dtype in (mx.bfloat16, mx.float16)
+            and h.shape[-1] >= 256
+            and (h.shape[-1] % 8) == 0
+            and len(self.layers) > 0
+        )
+        with _prefill_cache_scope() if prefill_cache_scoped else nullcontext():
+            if use_fused_wideres:
+                if prefill_backpressure:
+                    return run_wide_residual_layers_fused(
+                        self.layers,
+                        layer_caches,
+                        streams,
+                        self.wide_residual_readout,
+                        self.norm,
+                        ssm_mask=ssm_mask,
+                        fa_mask=fa_mask,
+                        gdn_sink=gdn_sink,
+                        prefill_backpressure=True,
+                        prefill_backpressure_stride=2,
+                        wide_read2_fn=wide_read2_rms_norm,
+                    )
+                return run_wide_residual_layers_compiled(
+                    self.layers,
+                    layer_caches,
+                    streams,
+                    self.wide_residual_readout,
+                    self.norm,
+                    ssm_mask=ssm_mask,
+                    fa_mask=fa_mask,
+                    gdn_sink=gdn_sink,
+                    prefill_backpressure=False,
+                    wide_read2_fn=wide_read2_rms_norm,
+                    write_read1_fn=wide_write_and_read_normed_v8,
+                    write_read2_fn=wide_write_and_read2_normed_v8,
+                    write_final_fn=wide_write_and_final_norm_v8,
+                )
+            shared_topk: mx.array | None = None
+            lagged: mx.array | None = None
+            for layer, layer_cache in zip(self.layers, layer_caches):
+                mask = ssm_mask if layer.is_linear_attention else fa_mask
+                streams, shared_topk = layer(
+                    streams,
+                    mask=mask,
+                    cache=layer_cache,
+                    shared_topk_idx=shared_topk,
+                    gdn_sink=gdn_sink,
+                )
+                if prefill_backpressure:
+                    mx.async_eval(streams)
+                    if lagged is not None:
+                        mx.eval(lagged)
+                    lagged = streams
+            if lagged is not None:
+                mx.eval(lagged)
 
         return self.wide_residual_readout.read_normed(streams, self.norm)
 
@@ -290,9 +479,65 @@ class LanguageModel(nn.Module):
         self._omlx_mtp_decode_enabled = active
         self._omlx_mtp_chain = active
         self._omlx_mtp_head_hidden_normed = True
+        self._omlx_mtp_head_cache_only = active
         max_depth = int((self.config.mtp_config or {}).get("depth", 3))
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
         self._omlx_mtp_depth_fixed = bool(depth_fixed)
+        if (
+            active
+            and not self.training
+            and self.config.hidden_size >= 256
+            and mx.default_device() == mx.gpu
+        ):
+            from ._m1max_mtp_fast import install_mistral_large5_mtp_adapters
+
+            _draft_mode = os.environ.get("OMLX_M1MAX_DRAFT_HEAD_MODE", "symq1").strip().lower() or "symq1"
+            _default_k = "128" if _draft_mode in ("symq1", "symq2") else "64"
+            _cand_k = int(os.environ.get("OMLX_M1MAX_DRAFT_CANDIDATES", _default_k))
+            _temp_sc = float(os.environ.get("OMLX_M1MAX_DRAFT_TEMP_SCALE", "0.80"))
+            _temp_sched_env = os.environ.get("OMLX_M1MAX_DRAFT_TEMP_SCHEDULE")
+            _temp_sched = (
+                "0.80,0.75,0.68,0.62,0.58"
+                if (_temp_sched_env is None and "OMLX_M1MAX_DRAFT_TEMP_SCALE" not in os.environ)
+                else _temp_sched_env
+            )
+            _scale_minp = os.environ.get("OMLX_M1MAX_DRAFT_SCALE_MINP", "1").strip().lower() in (
+                "1", "true", "yes", "on",
+            )
+            install_mistral_large5_mtp_adapters(
+                self,
+                draft_head_mode=_draft_mode,
+                candidates=_cand_k,
+                quantize_mtp_bits=None,
+                quantize_mtp_group_size=64,
+                keep_bf16_mtp_params=False,
+                draft_temp_scale=_temp_sc,
+                draft_temp_schedule=_temp_sched,
+                scale_before_minp=_scale_minp,
+            )
+            if (
+                not is_nax_available()
+                and mx.default_device() == mx.gpu
+                and self.config.hidden_size >= 256
+                and "mtp" in self
+            ):
+                from ._m1max_q8_kernels import install_g13_prefill_q8_linears
+
+                install_g13_prefill_q8_linears(
+                    self.mtp,
+                    min_rows=512,
+                    prefill_mode="hybrid",
+                    prefill_mma_variant="k32_hd",
+                )
+            if not depth_fixed:
+                from ._m1max_mtp_adaptive import lift_mistral_large5_mtp_max_depth
+
+                lift_mistral_large5_mtp_max_depth(
+                    self,
+                    enabled=True,
+                    max_depth=max(max_depth, 5),
+                    depth_fixed=False,
+                )
 
     def get_mtp_module(self) -> MistralLarge5MTP | None:
         if self._omlx_mtp_decode_enabled and "mtp" in self:
@@ -316,6 +561,36 @@ class LanguageModel(nn.Module):
         return self.mtp.make_cache()
 
     def _project_logits(self, h: mx.array) -> mx.array:
+        if self.lm_head is not None:
+            head = self.lm_head
+            if (
+                self.unemb_logits_in_fp32
+                and not self.training
+                and mx.default_device() == mx.gpu
+            ):
+                if is_q8_affine_linear(head) and self.config.hidden_size >= 256:
+                    _n_rows_h = h.shape[0] * h.shape[1] if h.ndim == 3 else h.shape[0]
+                    if (
+                        2 <= _n_rows_h <= 5
+                        and os.environ.get("OMLX_M1MAX_HEAD_BMAX", "1") != "0"
+                    ):
+                        _logits, _head_bmax = q8_decode_head(
+                            h,
+                            head.weight,
+                            head.scales,
+                            head.biases,
+                            return_bmax=True,
+                            bmax_block_size=32,
+                        )
+                        register_head_bmax(_logits, _head_bmax)
+                        return _logits
+                    return q8_decode_head(h, head.weight, head.scales, head.biases)
+                if (
+                    type(head) is nn.Linear
+                    and head.weight.dtype == mx.bfloat16
+                    and "bias" not in head
+                ):
+                    return bf16_decode_head(h, head.weight)
         if self.unemb_logits_in_fp32:
             h = h.astype(mx.float32)
         if self.lm_head is not None:
@@ -357,7 +632,21 @@ class LanguageModel(nn.Module):
         """Run one sequential MTP draft step and project logits via shared lm_head."""
         if "mtp" not in self:
             raise RuntimeError("mtp_forward called without attached MTP module")
+        _mtp_t = int(input_ids.shape[1]) if input_ids.ndim >= 2 else 0
+        if 1 <= _mtp_t <= 16:
+            _latch_cb_mode(False)
         inputs_embeds = self.model.embed_tokens(input_ids)
+        if (
+            not return_hidden
+            and logits_keep == 1
+            and cache is not None
+            and int(inputs_embeds.shape[1]) > 1
+        ):
+            fast_last = prime_mtp_cache_and_last_hidden(
+                self.mtp, inputs_embeds, h, cache=cache
+            )
+            if fast_last is not None:
+                return self._project_logits(fast_last)
         out_h = self.mtp(inputs_embeds, h, cache=cache)
         logits_src = (
             out_h[:, -logits_keep:, :]
@@ -366,6 +655,9 @@ class LanguageModel(nn.Module):
         )
         logits = self._project_logits(logits_src)
         return (logits, out_h) if return_hidden else logits
+
+    mtp_forward._omlx_lm_head_logits = True
+    mtp_forward._omlx_head_cache_only = True
 
     def rollback_speculative_cache(
         self,
@@ -396,35 +688,7 @@ class LanguageModel(nn.Module):
                 assert gdn_states is not None
                 entry = gdn_states[gdn_idx]
                 gdn_idx += 1
-                if entry and entry[0] == "snapshot":
-                    _, state_hist, conv_input, kernel_size = entry
-                    cache[0] = conv_input[:, n_keep : n_keep + kernel_size - 1]
-                    cache[1] = state_hist[:, n_keep - 1]
-                    cache.advance(-trim)
-                else:
-                    (
-                        q,
-                        k,
-                        v,
-                        g,
-                        beta,
-                        init_state,
-                        conv_input,
-                        kernel_size,
-                        mask,
-                    ) = entry
-                    _, state_n = gdp_recurrence(
-                        q[:, :n_keep],
-                        k[:, :n_keep],
-                        v[:, :n_keep],
-                        g[:, :n_keep],
-                        beta[:, :n_keep],
-                        state=init_state,
-                        mask=mask[:, :n_keep] if mask is not None else None,
-                    )
-                    cache[0] = conv_input[:, n_keep : n_keep + kernel_size - 1]
-                    cache[1] = state_n
-                    cache.advance(-trim)
+                rollback_gdp_cache_entry(cache, entry, n_keep, trim)
             else:
                 cache.trim(trim)
         return accepted
@@ -439,6 +703,13 @@ class LanguageModel(nn.Module):
         **kwargs: Any,
     ) -> LanguageModelOutput:
         n_confirmed = kwargs.pop("n_confirmed", 0)
+        _seq_t = int(inputs_embeds.shape[1]) if inputs_embeds is not None else (
+            int(inputs.shape[1]) if inputs is not None else 0
+        )
+        if _seq_t >= 64:
+            _latch_cb_mode(True)
+        elif 1 <= _seq_t <= 16:
+            _latch_cb_mode(False)
         gdn_sink: list[Any] | None = [] if return_hidden else None
         out = self.model(
             inputs, cache=cache, inputs_embeds=inputs_embeds, gdn_sink=gdn_sink

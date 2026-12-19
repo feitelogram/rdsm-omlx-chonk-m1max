@@ -1435,6 +1435,8 @@ def _checkpoint_weight_prefix(
         return None
 
     index_path = p / "model.safetensors.index.json"
+    if not index_path.exists():
+        index_path = p / "consolidated.safetensors.index.json"
     if index_path.exists():
         try:
             data = json.loads(index_path.read_text())

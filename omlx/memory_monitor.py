@@ -910,6 +910,7 @@ class MemoryMonitor:
                 _Qwen4ExpPrefillMemoryProfile,
                 _GLM5NextPrefillMemoryProfile,
                 _DeepSeekV41PrefillMemoryProfile,
+                _MistralLarge5PrefillMemoryProfile,
             ),
         )
 
@@ -1930,6 +1931,120 @@ class _Ernie55PrefillMemoryProfile:
         return 2 * self.dtype_size * rows * hca_keys
 
 
+@dataclass(frozen=True)
+class _MistralLarge5PrefillMemoryProfile:
+    """Static prefill memory model for Mistral Large 5 (GDP + NoPE Sparse-MQA + Latent MoE).
+
+    Enables flat-overhead accounting so allocator pool noise is charged once
+    instead of poisoning a token-linear EWMA and wiping MoE offload slots.
+    """
+
+    kv_bytes_per_token: float
+    hidden_size: int
+    num_attention_heads: int
+    head_dim: int
+    index_topk: int
+    index_n_heads: int
+    gdp_proj_dim: int
+    gdp_conv_dim: int
+    gdp_out_dim: int
+    moe_top_k: int
+    moe_latent_size: int
+    moe_intermediate_size: int
+    dtype_size: float
+    score_dtype_size: float = 4.0
+    max_routes_per_eval: int = 4096
+    fused_sparse_kernels: bool = True
+
+    def estimate_resident_kv_bytes(
+        self, num_tokens: int, *, chunk_tokens: int = 1
+    ) -> int:
+        if num_tokens <= 0:
+            return 0
+        return int(self.kv_bytes_per_token * int(num_tokens))
+
+    def estimate_prefill_transient_bytes(
+        self, query_tokens: int, kv_len: int
+    ) -> int:
+        if query_tokens <= 0 or kv_len <= 0:
+            return 0
+        q = int(query_tokens)
+        k = int(kv_len)
+        ds = self.dtype_size
+
+        gdp = int(
+            q
+            * (
+                self.gdp_proj_dim
+                + self.gdp_conv_dim
+                + 3 * self.hidden_size
+                + self.gdp_out_dim
+            )
+            * ds
+        )
+        active_routes = min(q * self.moe_top_k, self.max_routes_per_eval)
+        moe = int(
+            (
+                active_routes * (self.moe_intermediate_size + self.moe_latent_size)
+                + q * self.moe_top_k * self.moe_latent_size
+            )
+            * ds
+        )
+        if k <= self.index_topk:
+            dsa = int(
+                q
+                * (self.num_attention_heads * self.head_dim * 2 + 3 * self.hidden_size)
+                * ds
+            )
+        else:
+            lc = min(q, max(64, (16 * 1024 * 1024) // max(k, 1)))
+            score_bytes = (
+                int(lc * k * ds)
+                if self.fused_sparse_kernels
+                else int(self.index_n_heads * lc * k * self.score_dtype_size)
+            )
+            dsa = score_bytes + int(
+                q
+                * (self.num_attention_heads * self.head_dim + 3 * self.hidden_size)
+                * ds
+            )
+        return max(gdp, dsa) + moe
+
+
+def _make_mistral_large5_prefill_memory_profile(
+    config: Any,
+    *,
+    compute_dtype_size: float,
+) -> PrefillMemoryProfile | None:
+    if not isinstance(config, MistralLarge5TextConfig):
+        return None
+    kv_bpt = estimate_mistral_large5_kv_bytes_per_token(config, compute_dtype_size)
+    if kv_bpt is None:
+        return None
+    h_gdp = int(config.linear_num_value_heads)
+    dk = int(config.linear_key_head_dim)
+    dv = int(config.linear_value_head_dim)
+    r_hh = int(config.linear_num_householder)
+    conv_dim = h_gdp * (dk + r_hh * dk + r_hh * dv)
+    out_dim = h_gdp * dv
+    proj_dim = conv_dim + out_dim + h_gdp * (1 + r_hh)
+    return _MistralLarge5PrefillMemoryProfile(
+        kv_bytes_per_token=kv_bpt,
+        hidden_size=int(config.hidden_size),
+        num_attention_heads=int(config.num_attention_heads),
+        head_dim=int(config.head_dim),
+        index_topk=int(config.index_topk or 2048),
+        index_n_heads=int(config.index_n_heads or 4),
+        gdp_proj_dim=proj_dim,
+        gdp_conv_dim=conv_dim,
+        gdp_out_dim=out_dim,
+        moe_top_k=int(config.num_experts_per_tok),
+        moe_latent_size=int(config.moe_latent_size),
+        moe_intermediate_size=int(config.moe_intermediate_size),
+        dtype_size=float(compute_dtype_size),
+    )
+
+
 def make_prefill_memory_profile(
     config: Any,
     *,
@@ -1950,6 +2065,10 @@ def make_prefill_memory_profile(
         )
     if model_type.startswith("deepseek_v41"):
         return _make_deepseek_v41_prefill_memory_profile(
+            config, compute_dtype_size=compute_dtype_size
+        )
+    if isinstance(config, MistralLarge5TextConfig) or model_type == "mistral_large5":
+        return _make_mistral_large5_prefill_memory_profile(
             config, compute_dtype_size=compute_dtype_size
         )
     if not model_type.startswith("deepseek_v4"):

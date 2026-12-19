@@ -1486,6 +1486,11 @@ _QSA_KV_CACHE_TYPES = frozenset(
 
 # The one snapshot source allowed off the block grid.
 _TAIL_SNAPSHOT_SOURCE = "prefill_tail"
+from ._m1max_prefix_cache_patch import (
+    effective_decode_total_tokens as _effective_decode_total_tokens,
+    output_tokens_cacheable as _output_tokens_cacheable,
+    should_skip_inflight_boundary_snapshot as _should_skip_inflight_boundary_snapshot,
+)
 
 
 def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
@@ -1517,11 +1522,6 @@ class _BoundaryStoreUnavailable(Exception):
     """
 
 
-def _output_tokens_cacheable(request: "Request") -> bool:
-    """Output tokens are reusable unless the next turn drops a <think> block."""
-    return not getattr(request, "needs_think_prefix", False) or bool(
-        getattr(request, "preserve_reasoning", False)
-    )
 
 
 def _detach(value, copies: list, seen: set, depth: int):
@@ -3790,6 +3790,23 @@ class Scheduler:
                 model_type = str(
                     getattr(getattr(self.model, "config", None), "model_type", "") or ""
                 )
+            if not model_type or model_type in ("vlm", "llm"):
+                for cand in (
+                    getattr(self.model, "_vlm_model", None),
+                    getattr(self.model, "_language_model", None),
+                    getattr(self.model, "language_model", None),
+                    getattr(getattr(self.model, "_vlm_model", None), "language_model", None),
+                ):
+                    mt = str(
+                        getattr(cand, "model_type", "")
+                        or getattr(getattr(cand, "config", None), "model_type", "")
+                        or ""
+                    )
+                    if mt:
+                        model_type = mt
+                        break
+            if model_type == "mistral_large5":
+                return _QWEN4_WIDE_PREFILL_STEP if self.config.moe_offload_active else 4096
             if not is_qwen4_exp_model_type(model_type):
                 return 0
             from .custom_kernels.attention import fast
@@ -10087,8 +10104,14 @@ class Scheduler:
         if block_size <= 0:
             return
 
-        total_tokens = request.num_tokens
+        total_tokens = _effective_decode_total_tokens(request)
         if total_tokens <= 0 or total_tokens % block_size != 0:
+            return
+        if _should_skip_inflight_boundary_snapshot(
+            request,
+            total_tokens,
+            think_start_ids=self._resolve_think_start_token_ids(),
+        ):
             return
 
         if not self._detect_boundary_snapshot_need():
@@ -10605,9 +10628,10 @@ class Scheduler:
         """
         if getattr(request, "skip_cache_store", False):
             return
+        think_ids = self._resolve_think_start_token_ids()
         token_count = (
-            request.num_tokens
-            if _output_tokens_cacheable(request)
+            _effective_decode_total_tokens(request)
+            if _output_tokens_cacheable(request, think_start_ids=think_ids)
             else len(request.prompt_token_ids)
         )
         block_size = self.config.paged_cache_block_size
@@ -10673,7 +10697,9 @@ class Scheduler:
 
         prompt_tokens = list(request.prompt_token_ids or [])
         folded_output_tokens = _request_count(request, "requeued_output_tokens")
-        if _output_tokens_cacheable(request):
+        think_ids = self._resolve_think_start_token_ids()
+        output_cacheable = _output_tokens_cacheable(request, think_start_ids=think_ids)
+        if output_cacheable:
             prompt_tokens += list(getattr(request, "output_token_ids", None) or [])[
                 folded_output_tokens:
             ]
@@ -10738,7 +10764,7 @@ class Scheduler:
                 request_id,
                 len(token_sequence),
                 len(prompt_tokens),
-                "prompt + output" if _output_tokens_cacheable(request) else "prompt only",
+                "prompt + output" if output_cacheable else "prompt only",
                 len(intermediate_snapshots) if intermediate_snapshots else 0,
             )
             return (
@@ -15524,7 +15550,10 @@ class Scheduler:
                                 ) = prompt_boundary_store
                                 cacheable_sequence = list(token_sequence_to_store)
                             else:
-                                if _output_tokens_cacheable(request):
+                                if _output_tokens_cacheable(
+                                    request,
+                                    think_start_ids=self._resolve_think_start_token_ids(),
+                                ):
                                     cacheable_sequence = full_token_sequence
                                 else:
                                     # <think> output is stripped before the next
@@ -16882,7 +16911,12 @@ class Scheduler:
                     self._tokens_since_clear_cache = getattr(
                         self, "_tokens_since_clear_cache", 0
                     ) + len(responses)
-                    if self._tokens_since_clear_cache >= 1024:
+                    if self._tokens_since_clear_cache >= 1024 or (
+                        self._memory_limit_bytes > 0
+                        and mx.get_cache_memory() > 1024 * 1024 * 1024
+                        and (mx.get_active_memory() + mx.get_cache_memory())
+                        >= int(self._memory_limit_bytes * 0.90)
+                    ):
                         Scheduler._clear_cache(self)
                         self._tokens_since_clear_cache = 0
                         # Refresh the executor-owned MLX active-memory sample.

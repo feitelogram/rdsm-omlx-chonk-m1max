@@ -25,6 +25,7 @@ _SUPPORTED_TYPES = frozenset(
         "minicpmv4_7",
         "inkling2_loop",
         "bailing_hybrid",
+        "mistral_large5",
     }
 )
 
@@ -47,9 +48,10 @@ def moe_offload_compatibility(model_path):
                 "MoE expert offload does not read oQh experts of this model type.",
             )
         files = [config, *path.glob("*.safetensors")]
-        index = path / "model.safetensors.index.json"
-        if index.exists():
-            files.append(index)
+        for idx_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+            index = path / idx_name
+            if index.exists():
+                files.append(index)
         signature = tuple(
             (str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in sorted(files)
         )
@@ -62,6 +64,18 @@ def moe_offload_compatibility(model_path):
 def _inspect(path, signature):
     raw = json.loads((Path(path) / "config.json").read_text())
     kind = raw["model_type"]
+    if kind == "mistral_large5":
+        from .mistral_large5.moe_offload import estimate_expert_savings
+
+        try:
+            if estimate_expert_savings(path, 0.125) > 0:
+                return True, ""
+        except KeyError as error:
+            return False, f"Could not read the expert layout: missing {error.args[0]}"
+        except ValueError as error:
+            return False, f"Could not read the expert layout: {error}"
+        return False, "The checkpoint has no offloadable routed experts."
+
     if kind == "deepseek_v41":
         from .deepseek_v41.moe_offload import estimate_expert_savings
 

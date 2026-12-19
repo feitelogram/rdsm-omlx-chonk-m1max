@@ -2284,6 +2284,15 @@ class VLMBatchedEngine(BaseEngine):
                         load_vision=not bool(
                             getattr(self._model_settings, "skip_vision_encoder", False)
                         ),
+                        moe_expert_offload_resident_fraction=(
+                            self._model_settings.moe_expert_offload_resident_fraction
+                            if getattr(
+                                self._model_settings,
+                                "moe_expert_offload_enabled",
+                                False,
+                            )
+                            else None
+                        ),
                         trust_remote_code=self._trust_remote_code,
                     )
                 if model_type in INKLING2_MODEL_TYPES:
@@ -2382,7 +2391,9 @@ class VLMBatchedEngine(BaseEngine):
         moe_offload_wrapped = 0
         offload_stats = offload_release = offload_restore = None
         offload_releasable = None
-        if getattr(self._model_settings, "moe_expert_offload_enabled", False):
+        if getattr(self._model_settings, "moe_expert_offload_enabled", False) and not getattr(
+            self._vlm_model, "_moe_offload_slots", None
+        ):
             from ..patches.moe_expert_offload import (
                 apply_moe_expert_offload,
                 materialize_offload_state,
@@ -2757,7 +2768,7 @@ class VLMBatchedEngine(BaseEngine):
             if self._scheduler_config
             else SchedulerConfig()
         )
-        scheduler_config.moe_offload_active = bool(moe_offload_wrapped)
+        scheduler_config.moe_offload_active = bool(moe_offload_wrapped or getattr(self._vlm_model, "_moe_offload_slots", None))
 
         engine_config = EngineConfig(
             model_name=self._model_name,
@@ -3193,6 +3204,9 @@ class VLMBatchedEngine(BaseEngine):
         engram = getattr(self._vlm_model, "_omlx_engram_ssd", None)
         if engram is not None:
             engram.close()
+        close_model = getattr(self._vlm_model, "close", None)
+        if callable(close_model):
+            close_model()
 
         if self._vision_cache is not None:
             try:

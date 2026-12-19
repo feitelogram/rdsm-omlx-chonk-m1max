@@ -8,6 +8,8 @@ import mlx.nn as nn
 from mlx_lm.models.base import create_attention_mask
 from mlx_lm.models.cache import CacheList, KVCache
 
+from ._m1max_decode_compile import CompiledMTPStaticBlocks
+from ._m1max_mtp_pipeline import get_mtp_prefill_chunk_size
 from .config import TextConfig
 from .moe import ClampedReLU2FeedForward, MistralLatentMoE
 from .sparse_mqa import MistralSparseMQAAttention
@@ -111,12 +113,24 @@ class MistralLarge5MTP(nn.Module):
                 caches.append(KVCache())
         return caches
 
-    def __call__(
+    def _forward_chunk(
         self,
         inputs_embeds: mx.array,
         hidden_states: mx.array,
         cache: list[Any] | None = None,
     ) -> mx.array:
+        if not self.training and mx.default_device() == mx.gpu:
+            blocks = getattr(self, "_m1max_w14_mtp_compile", None)
+            if blocks is None:
+                blocks = CompiledMTPStaticBlocks(self)
+                object.__setattr__(self, "_m1max_w14_mtp_compile", blocks)
+            if 1 <= int(inputs_embeds.shape[1]) <= blocks.max_compile_m:
+                return blocks.forward_chunk(
+                    inputs_embeds,
+                    hidden_states,
+                    cache=cache,
+                    create_mask_fn=create_attention_mask,
+                )
         if self.norm_e is not None and self.norm_h is not None:
             inputs_embeds = self.norm_e(inputs_embeds)
             hidden_states = self.norm_h(hidden_states)
@@ -144,3 +158,35 @@ class MistralLarge5MTP(nn.Module):
             x, residual = layer(x, residual, mask=mask, cache=layer_cache)
 
         return self.norm(residual + x) if residual is not None else self.norm(x)
+
+    def __call__(
+        self,
+        inputs_embeds: mx.array,
+        hidden_states: mx.array,
+        cache: list[Any] | None = None,
+        extra_cache: list[Any] | None = None,
+    ) -> mx.array:
+        # Support both native (inputs_embeds, hidden_states, cache=...) and
+        # batch_generator._CoarseDraftHead.hidden(hidden_states, tokens, embed_tokens, cache).
+        if callable(cache):
+            inputs_embeds, hidden_states = cache(hidden_states), inputs_embeds
+            cache = extra_cache
+
+        # W4-1 / prompt_priming memory guard: slice wide prefill chunks (>1024 tok)
+        # sequentially so resident MTP switch_mlp stays <= 80 MiB instead of 640 MiB at 8K.
+        seq_len = int(inputs_embeds.shape[1])
+        chunk_lim = get_mtp_prefill_chunk_size(4096)
+        if cache is not None and seq_len > chunk_lim:
+            outs: list[mx.array] = []
+            for start in range(0, seq_len, chunk_lim):
+                end = min(seq_len, start + chunk_lim)
+                chunk_out = self._forward_chunk(
+                    inputs_embeds[:, start:end],
+                    hidden_states[:, start:end],
+                    cache=cache,
+                )
+                mx.eval(chunk_out)
+                outs.append(chunk_out)
+            return mx.concatenate(outs, axis=1)
+
+        return self._forward_chunk(inputs_embeds, hidden_states, cache=cache)

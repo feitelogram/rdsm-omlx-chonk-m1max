@@ -49,6 +49,7 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "qwen4_exp",
     "qwen4_moe",
     "inkling2_loop",
+    "mistral_large5",
 )
 
 QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe"})
