@@ -16,16 +16,16 @@ Measured across **3 interleaved multi-turn trials** (87 core prose, code, mixed,
 
 *(\*`C25b` & `C26` anchored to `C20`'s full-suite scale via matched-thermal paired `A-B-B-A` ratios; empirically verified Apple M1 Max warm silicon ceilings for this workload: **`~547 tok/s`** prefill at `4K`, and **`~77 tok/s`** realistic end-to-end / **`~95 tok/s`** ideal silicon non-greedy decode.)*
 
-### Thinking Compression & Anti-Loop Runtime (`Track C` Frozen-Trunk Swift LoRA + Zero-Clipping Anti-Rut)
+### Thinking Compression & Anti-Loop Runtime (`[THINK]`-Gated Concise-Reasoning LoRA + Zero-Clipping Anti-Rut)
 
-Includes opt-in, zero-weight-mutation support for **`[THINK]`-gated `L32–L39` + `readout` Swift LoRA adapters** (`OMLX_M1MAX_SWIFT_LORA_PATH` / `SCALE` / `THINK_ONLY=1`) and a pure **zero-clipping Tier-1 8-gram verbatim anti-rut processor** (`OMLX_M1MAX_THINKING_EFFICIENCY=anti_rut_only`, `soft_budget=None`, `hard_budget=None`). Audited on a strictly blind, unclipped `18`-task Hard Acid Test (`max_tokens=8192`: `8` Olympiad Math + `6` Hard Sandboxed Coding + `4` CSP Logic, `t=1.0, min_p=0.005`):
+Includes opt-in, zero-weight-mutation support for **`[THINK]`-gated `L32–L39` + `readout` Concise-Reasoning LoRA adapters** ([`rdsm/NemoChonk-Nano-95B-A7B-Preview-concise-think-lora`](https://huggingface.co/rdsm/NemoChonk-Nano-95B-A7B-Preview-concise-think-lora), `7.25 MiB` BF16) and a pure **zero-clipping Tier-1 8-gram verbatim anti-rut processor** (`OMLX_M1MAX_THINKING_EFFICIENCY=anti_rut_only`, `soft_budget=None`, `hard_budget=None`). Audited on a strictly blind, unclipped `18`-task Hard Acid Test (`max_tokens=8192`: `8` Olympiad Math + `6` Hard Sandboxed Coding + `4` CSP Logic, `t=1.0, min_p=0.005`):
 
 | Arm (`max_tokens=8192`, 18 Blind Hard Tasks) | Artificial Clipping? | Total (18) | Olympiad Math-8 | Hard Coding-6 | Logic-4 | Think Tok (`med / mean`) | TTA (`med / mean`) | Held-Out PPL |
 |---|---|---:|---:|---:|---:|---|---|---|
 | `B0_Base` (unmodified `C26`, `effort=high`) | None | `14/18` (`77.8%`) | `8/8` | `2/6` *(4 hit 8191)* | `4/4` | `3609 / 4256` | `96.3s / 100.8s` | `22.4871` |
 | `B4_EffortLow` (native `effort=low`) | None | `13/18` (`72.2%`) | `4/8` (`-50 pp`) | `5/6` | `4/4` | `1283 / 2511` | `28.1s / 53.1s` | `22.544` |
-| **`B5_SwiftLoRA_Pure` (`anti_rut_only`, `scale=1.00`)** | **None (`0`-clip)** | **`14/18` (`77.8%`)** | **`7/8`** | **`3/6`** | **`4/4`** | **`1940 / 2965` (`-46.2%` med / `-30.3%` mean)** | **`39.5s / 61.7s` (`2.44×` med!)** | **`22.4871` (`0.0000`)** |
-| **`B3_SwiftLoRA` (`unclipped_guard`, `scale=0.80`)** | High reserve (`6656`) | **`18/18` (`100.0%`)** | **`8/8`** | **`6/6`** | **`4/4`** | **`2178 / 3009` (`-34.9%` on `14/14` organic, `p=6.1e-5`)** | **`42.8s / 65.7s` (`2.25×` med!)** | **`22.4871` (`0.0000`)** |
+| **`B5_LoRA_Pure` (`anti_rut_only`, `scale=1.00`)** | **None (`0`-clip)** | **`14/18` (`77.8%`)** | **`7/8`** | **`3/6`** | **`4/4`** | **`1940 / 2965` (`-46.2%` med / `-30.3%` mean)** | **`39.5s / 61.7s` (`2.44×` med!)** | **`22.4871` (`0.0000`)** |
+| **`B3_LoRA` (`unclipped_guard`, `scale=0.80`)** | High reserve (`6656`) | **`18/18` (`100.0%`)** | **`8/8`** | **`6/6`** | **`4/4`** | **`2178 / 3009` (`-34.9%` on `14/14` organic, `p=6.1e-5`)** | **`42.8s / 65.7s` (`2.25×` med!)** | **`22.4871` (`0.0000`)** |
 
 ### Key Apple M1 Max (`applegpu_g13s`) Optimizations
 
@@ -33,15 +33,16 @@ Includes opt-in, zero-weight-mutation support for **`[THINK]`-gated `L32–L39` 
 - **Distribution-Exact Stochastic Lightning MTP-3 + Compiled C/CPython `256K` Suffix Automaton**: Sparse `min_p` exact verifier (`0.0000` target bias), `SymQ1` (`113 MiB`) coarse draft head + exact-Q8 128-row rescorer, unified last-row fold, confidence-gated adaptive draft depth, and `<1 µs` C/CPython Suffix Automaton (`_sam_core.c`) for free lossless multi-token code/diff/JSON drafting (`+22.2%` accepted copies, `94.5 tok/s` agentic).
 - **Full `256K` Pure BF16 KV & Zero-Reconcile Stability**: Fixed `nn.Module`-vs-`dict` MTP rollback bug (`0` reconciles), lossless `w1_s2` MoE scale packing (`-966 MiB`), bounded `step=128` DSA prefill indexer, upstream `#6605` GDP conv-state slice-view leak fix, and race-free async SSD cache-clear skip.
 - **MLX 64-Command-Buffer Ring Fix**: Automatically configures `MLX_MAX_OPS_PER_BUFFER=64` and `MLX_MAX_MB_PER_BUFFER=1024` (with a race-free prefill latch) to eliminate Apple `MTLCommandQueue` ring stalls on large `>800 MB` MoE tensors.
-- **Zero-Offload 64 GB Fit + Opt-In Zero-Clipping Swift LoRA**: Keeps all MXFP4 routed experts untouched while optionally quantizing non-sensitive trunk projections at load time so the 95B model stays 100% resident in 64 GB unified memory with zero swapouts:
+- **Zero-Offload 64 GB Fit + Opt-In Zero-Clipping Concise-Reasoning LoRA**: Keeps all MXFP4 routed experts untouched while optionally quantizing non-sensitive trunk projections at load time so the 95B model stays 100% resident in 64 GB unified memory with zero swapouts:
 
 ```bash
 export OMLX_ML5_TRUNK_Q8=1
 export OMLX_ML5_LM_HEAD_Q8=1
 export OMLX_ML5_TRUNK_Q4_GROUPS="gdp_wqkv,shared"
-# Optional: zero-clipping anti-rut + [THINK]-gated L32-L39 Swift LoRA (zero raw weight mutation)
+# Optional: zero-clipping anti-rut + [THINK]-gated L32-L39 LoRA (zero raw weight mutation)
+# huggingface-cli download rdsm/NemoChonk-Nano-95B-A7B-Preview-concise-think-lora --local-dir ~/.omlx/adapters/nemochonk-concise-think-lora-v1
 export OMLX_M1MAX_THINKING_EFFICIENCY="anti_rut_only"
-export OMLX_M1MAX_SWIFT_LORA_PATH="/path/to/nemochonk-swift-lora-v1"
+export OMLX_M1MAX_SWIFT_LORA_PATH="$HOME/.omlx/adapters/nemochonk-concise-think-lora-v1"
 export OMLX_M1MAX_SWIFT_LORA_SCALE="0.85"
 export OMLX_M1MAX_SWIFT_LORA_THINK_ONLY="1"
 omlx serve
