@@ -9174,6 +9174,12 @@ class Scheduler:
                 )
                 if parser_trailing_ids is not None:
                     trailing_ids = parser_trailing_ids
+                _is_bracket_think = self._get_output_parser_thinking_start_text() == "[THINK]"
+                _start_in_think = (
+                    bool(getattr(request, "needs_think_prefix", False))
+                    if _is_bracket_think
+                    else (not optional_thinking)
+                )
                 processor = ThinkingBudgetProcessor(
                     think_end_token_ids=think_end_ids,
                     budget=sampling_params.thinking_budget,
@@ -9181,9 +9187,36 @@ class Scheduler:
                     leading_token_ids=leading_ids,
                     trailing_token_ids=trailing_ids,
                     token_to_piece=self._thinking_budget_token_to_piece,
-                    start_in_thinking=not optional_thinking,
+                    start_in_thinking=_start_in_think,
                 )
                 logits_processors.append(processor)
+
+        # Phase 2 Track A (opt-in): MTP-compatible ThinkingEfficiencyProcessor for NemoChonk ([THINK]/[/THINK]).
+        import os as _os
+        _eff_profile = _os.environ.get("OMLX_M1MAX_THINKING_EFFICIENCY", "").strip().lower()
+        if (
+            _eff_profile
+            and _eff_profile not in ("0", "off", "none", "false", "disabled")
+            and grammar_allows_thinking
+            and request is not None
+            and self._get_output_parser_thinking_start_text() == "[THINK]"
+        ):
+            from .patches.mistral_large5._m1max_thinking_efficiency import (
+                ThinkingEfficiencyConfig,
+                ThinkingEfficiencyProcessor,
+            )
+
+            _eff_cfg = ThinkingEfficiencyConfig.from_profile(
+                _eff_profile,
+                max_tokens=getattr(sampling_params, "max_tokens", None),
+                start_in_thinking=bool(getattr(request, "needs_think_prefix", False)),
+            )
+            if _eff_cfg is not None:
+                _eff_proc = ThinkingEfficiencyProcessor(
+                    _eff_cfg,
+                    token_to_piece=self._thinking_budget_token_to_piece,
+                )
+                logits_processors.append(_eff_proc)
 
         # Add grammar constraint processor for structured output.
         # Reasoning-aware grammars handle thinking/output phases through
@@ -16911,11 +16944,19 @@ class Scheduler:
                     self._tokens_since_clear_cache = getattr(
                         self, "_tokens_since_clear_cache", 0
                     ) + len(responses)
-                    if self._tokens_since_clear_cache >= 1024 or (
-                        self._memory_limit_bytes > 0
-                        and mx.get_cache_memory() > 1024 * 1024 * 1024
-                        and (mx.get_active_memory() + mx.get_cache_memory())
-                        >= int(self._memory_limit_bytes * 0.90)
+                    _inflight = getattr(self, "_inflight_store_futures", None)
+                    _has_inflight_store = bool(
+                        _inflight
+                        and any(not fut.done() for fut in list(_inflight.values()))
+                    )
+                    if not _has_inflight_store and (
+                        self._tokens_since_clear_cache >= 1024
+                        or (
+                            self._memory_limit_bytes > 0
+                            and mx.get_cache_memory() > 1024 * 1024 * 1024
+                            and (mx.get_active_memory() + mx.get_cache_memory())
+                            >= int(self._memory_limit_bytes * 0.90)
+                        )
                     ):
                         Scheduler._clear_cache(self)
                         self._tokens_since_clear_cache = 0
@@ -16926,6 +16967,11 @@ class Scheduler:
                         # the whole generation, blinding the hard-watermark
                         # abort to decode-time growth (#3226).
                         self._current_usage_bytes()
+                    elif _has_inflight_store and finished_ids:
+                        # Avoid blocking the final SSE token on _mx_buffer_access_lock while
+                        # _async_store_cache_worker flushes multi-GB 256K SSD blocks; the
+                        # worker-drain path already schedules the deferred clear once unlocked.
+                        self._schedule_deferred_metal_clear()
 
         except _PrefillAbortedError:
             # Prefill was interrupted by a pending abort.

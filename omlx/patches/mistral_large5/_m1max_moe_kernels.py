@@ -1647,6 +1647,15 @@ inline float dot8_h2_h4(fp4_h2_8 w, half4 xl, half4 xh) {{
                fma(float(xh.y), float(w.v1.y), float(xh.x) * float(w.v0.y))));
     return t0 + t1;
 }}
+
+// W21-W1-S2-PACK: 0-branch decode for duplicated-base 12+12 uint2 lossless w1 scales (max_span<=3, 0 zeros, max_e<=240).
+inline float w1_s2_12x12_sc(uint2 s2, uint g) {{
+    const uint base = s2.x & 0xFFu;
+    const uint d = (g < 12u)
+        ? ((s2.x >> (8u + (g << 1))) & 3u)
+        : ((s2.y >> (8u + ((g - 12u) << 1))) & 3u);
+    return as_type<float>((base + 14u + d) << 23);
+}}
 """
     )
 
@@ -5544,7 +5553,7 @@ def _get_mxfp4_u4_g32_l32_grp_w16_kernel(
     )
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=96)
 def _get_q8_routed_down_half_kernel(
     n_tok: int,
     group_size: int = 64,
@@ -5552,15 +5561,15 @@ def _get_q8_routed_down_half_kernel(
     n_sg: int = 4,
     half_out: bool = True,
     bit_extract: bool = True,
+    x_is_half: bool = False,
 ) -> Any:
-    """W17-RDOWN: Zero-spill streaming 128-bit `uint4` 32-lane coalesced Q8 affine
+    """W17-RDOWN / W19-FP16-NORM-FEED: Zero-spill streaming 128-bit `uint4` 32-lane coalesced Q8 affine
     `routed_expert_down_proj` (`3072 -> 768`, `M = 1..6`) emitting `mx.float16` (`x_half`) directly!
 
     - Unpacks `RPSG` Q8 rows ONCE into `half4 wf[RPSG][4]` (zero `x0_m[M]..x3_m[M]` 64-80 reg
       spill at `M=4,5,6`!), then streams `m = 0..M-1` 1 token at a time (exact `m1_verify_qmv`
       Apple7 zero-spill pattern -> beats `stock+cast` across ALL `M=1..6`!).
-    - Eliminates Apple7's hard-coded `use_qmv_mma` (`M >= 3` padded `BM=8`) cliff on all 28L
-      `routed_expert_down_proj` (`768x3072 = 2.36M >= 2.1M`, #291) AND all 28 `.astype(float16)` casts!
+    - Wave 19: accepts BOTH `mx.bfloat16` AND `mx.float16` `x` (`x_is_half=True` for `#344` W19-FP16-NORM-FEED!).
     """
     assert 1 <= n_tok <= 6
     assert group_size in (32, 64, 128)
@@ -5568,6 +5577,11 @@ def _get_q8_routed_down_half_kernel(
     assert n_sg in (1, 2, 4)
     gs_shift = {32: 5, 64: 6, 128: 7}[group_size]
     out_expr = "half(bfloat(v))" if half_out else "bfloat(v)"
+    x_ptr_decl = (
+        "const device half4* xp4 = ((const device half4*)(x + (size_t)m * K)) + (k4 << 2);"
+        if x_is_half
+        else "const device vec<bfloat, 4>* xp4 = ((const device vec<bfloat, 4>*)(x + (size_t)m * K)) + (k4 << 2);"
+    )
     if bit_extract:
         unpack_code = """
             const uint w0 = pk.x, w1 = pk.y, w2 = pk.z, w3 = pk.w;
@@ -5618,7 +5632,7 @@ def _get_q8_routed_down_half_kernel(
         }}
         #pragma clang loop unroll(full)
         for (int m = 0; m < M; ++m) {{
-            const device vec<bfloat, 4>* xp4 = ((const device vec<bfloat, 4>*)(x + (size_t)m * K)) + (k4 << 2);
+            {x_ptr_decl}
             const float4 x0 = float4(xp4[0]), x1 = float4(xp4[1]), x2 = float4(xp4[2]), x3 = float4(xp4[3]);
             const float4 s4 = (x0 + x1) + (x2 + x3);
             const float xsum = (s4.x + s4.y) + (s4.z + s4.w);
@@ -5642,7 +5656,7 @@ def _get_q8_routed_down_half_kernel(
     }}
     """
     return mx.fast.metal_kernel(
-        name=f"m1max_w17_q8_rdown_{'h16' if half_out else 'bf16'}_m{n_tok}_gs{group_size}_r{rpsg}_s{n_sg}_b{int(bit_extract)}",
+        name=f"m1max_w17_q8_rdown_{'h16' if half_out else 'bf16'}_m{n_tok}_gs{group_size}_r{rpsg}_s{n_sg}_b{int(bit_extract)}_xh{int(x_is_half)}",
         input_names=["x", "w", "scales", "biases"],
         output_names=["y"],
         source=src,
@@ -5660,9 +5674,9 @@ def q8_routed_down_half(
     half_out: bool = True,
     variant: str = "auto",
 ) -> mx.array:
-    """W17-RDOWN zero-spill streaming fused Q8 affine `routed_expert_down_proj` (`M=1..6`) -> `mx.float16` (or `bfloat16`).
+    """W17-RDOWN / W19-FP16-NORM-FEED zero-spill streaming fused Q8 affine `routed_expert_down_proj` (`M=1..6`) -> `mx.float16` (or `bfloat16`).
 
-    Beats `stock + cast` across ALL `M=1..6` (zero spill at `M=4,5,6`!). Cleanly falls back to
+    Accepts BOTH `mx.bfloat16` and `mx.float16` `x` (W19-FP16-NORM-FEED!). Cleanly falls back to
     `mx.quantized_matmul` (+ `.astype(mx.float16)` when `half_out=True`) on CPU, unsupported
     `bits`/`group_size`, or `M > 6`.
     """
@@ -5676,7 +5690,7 @@ def q8_routed_down_half(
         and bits == 8
         and group_size in (32, 64, 128)
         and 1 <= n_tok <= 6
-        and x.dtype == mx.bfloat16
+        and x.dtype in (mx.bfloat16, mx.float16)
         and scales.dtype == mx.bfloat16
         and biases.dtype == mx.bfloat16
         and weight.dtype == mx.uint32
@@ -5703,7 +5717,9 @@ def q8_routed_down_half(
                 rpsg, n_sg = 2, 4
         rows_per_tg = rpsg * n_sg
         grid_y = ((n_out + rows_per_tg - 1) // rows_per_tg) * n_sg
-        (y,) = _get_q8_routed_down_half_kernel(n_tok, group_size, rpsg, n_sg, half_out, bit_extract)(
+        (y,) = _get_q8_routed_down_half_kernel(
+            n_tok, group_size, rpsg, n_sg, half_out, bit_extract, x.dtype == mx.float16
+        )(
             inputs=[mx.contiguous(x.reshape(n_tok, k_in)), weight, scales, biases],
             grid=(32, grid_y, 1),
             threadgroup=(32, n_sg, 1),
@@ -5711,10 +5727,604 @@ def q8_routed_down_half(
             output_dtypes=[mx.float16 if half_out else mx.bfloat16],
         )
         return y
+    x_ref = x if x.dtype == scales.dtype else x.astype(scales.dtype)
     out = mx.quantized_matmul(
-        x, weight, scales=scales, biases=biases, transpose=True, group_size=group_size, bits=bits
+        x_ref, weight, scales=scales, biases=biases, transpose=True, group_size=group_size, bits=bits
     )
     return out.astype(mx.float16) if half_out else out
+
+
+# ---------------------------------------------------------------------------
+# Wave 19 (W19-DUAL-GD): 1-Dispatch Dual-Dtype `Q8/Q4 routed_down + BF16 router`
+# GEMV (`-28` dispatches/cyc + `-28` `x_half` casts + reads `x` ONCE, BF16 & FP16 x!)
+# ---------------------------------------------------------------------------
+
+_W19_DUAL_GD_HEADER = """
+inline float4 w19_bf16_u2_to_f4(uint2 pk) {
+    return as_type<float4>(uint4(
+        (pk.x & 0xFFFFu) << 16,
+        pk.x & 0xFFFF0000u,
+        (pk.y & 0xFFFFu) << 16,
+        pk.y & 0xFFFF0000u
+    ));
+}
+"""
+
+
+@lru_cache(maxsize=128)
+def _get_moe_dual_gate_down_kernel(
+    n_tok: int,
+    down_bits: int = 8,
+    group_size: int = 64,
+    rpsg_d: int = 2,
+    rpsg_g: int = 2,
+    n_sg: int = 2,
+    mode: str = "u2_fpre",
+    x_is_half: bool = False,
+    half_down_out: bool = True,
+    gate_f32: bool = False,
+) -> Any:
+    """W19-DUAL-GD 1-dispatch dual-dtype `Q8/Q4 routed_down + BF16 router` GEMV (`M = 1..6`).
+
+    Computes BOTH `gate_logits = x @ W_gate.T` (BF16) AND `routed_in = qmm(x, W_down)` (Q8/Q4 affine)
+    in ONE single Metal dispatch (`-28` dispatches/cycle across 28L trunk + 1L MTP):
+    - Uniform `tg_y < tg_down` split -> 0 warp divergence, 0 barriers, 0 TG SRAM, exact FP32 accumulation.
+    - Emits `routed_in` directly in `mx.float16` (`x_half`) across ALL `M=1..6` (eliminating `x_in -> x_half`
+      cast in `moe_route_and_sort_topk10`!) and `gate_logits` in `bfloat16` (or `float32`).
+    - Accepts BOTH `mx.bfloat16` and `mx.float16` `x` (Day-1 compatible with `#344` W19-FP16-NORM-FEED!).
+    - `u2_fpre` (`8` elems/lane `uint2` Q8 + `uint4` BF16, pre-dequantized `float4` ONCE across all `M` tokens,
+      0 `xsum` inside `M` loop): only `~28-36` float regs even at `M=6` (zero Apple7 spills!).
+    """
+    assert 1 <= n_tok <= 6
+    assert down_bits in (4, 8)
+    assert group_size in (32, 64, 128)
+    assert rpsg_d in (2, 4) and rpsg_g in (2, 4) and n_sg in (1, 2, 4)
+    assert mode in ("u2_fpre", "u4_fpre", "u4_h4", "u2_hx")
+    gs_shift = {32: 5, 64: 6, 128: 7}[group_size]
+    down_out_expr = "half(bfloat(v))" if half_down_out else "bfloat(v)"
+    gate_out_expr = "v" if gate_f32 else "bfloat(v)"
+
+    if x_is_half:
+        x_load_2 = """
+                const device uint4* xp = ((const device uint4*)(x + (size_t)m * K)) + k8;
+                const uint4 xpk = *xp;
+                const float4 x0 = float4(as_type<half4>(xpk.xy));
+                const float4 x1 = float4(as_type<half4>(xpk.zw));"""
+        x_load_4 = """
+                const device uint4* xp = ((const device uint4*)(x + (size_t)m * K)) + (k4 << 1);
+                const uint4 xpk0 = xp[0], xpk1 = xp[1];
+                const float4 x0 = float4(as_type<half4>(xpk0.xy));
+                const float4 x1 = float4(as_type<half4>(xpk0.zw));
+                const float4 x2 = float4(as_type<half4>(xpk1.xy));
+                const float4 x3 = float4(as_type<half4>(xpk1.zw));"""
+    else:
+        x_load_2 = """
+                const device uint4* xp = ((const device uint4*)(x + (size_t)m * K)) + k8;
+                const uint4 xpk = *xp;
+                const float4 x0 = w19_bf16_u2_to_f4(xpk.xy);
+                const float4 x1 = w19_bf16_u2_to_f4(xpk.zw);"""
+        x_load_4 = """
+                const device uint4* xp = ((const device uint4*)(x + (size_t)m * K)) + (k4 << 1);
+                const uint4 xpk0 = xp[0], xpk1 = xp[1];
+                const float4 x0 = w19_bf16_u2_to_f4(xpk0.xy);
+                const float4 x1 = w19_bf16_u2_to_f4(xpk0.zw);
+                const float4 x2 = w19_bf16_u2_to_f4(xpk1.xy);
+                const float4 x3 = w19_bf16_u2_to_f4(xpk1.zw);"""
+
+    if down_bits == 4:
+        # Q4 affine: 16 elems per uint2 (8 B/lane = 256 B/SG), pre-deq exact float4 ONCE across M tokens!
+        down_body = f"""
+        constexpr int RPSG = {rpsg_d};
+        const int row0 = int(tg_y * NSG + sg) * RPSG;
+        if (row0 >= N_d) return;
+        const int Kw2 = w_d_shape[1] >> 1;
+        const int Kg = s_d_shape[1];
+        const device uint2* w2 = ((const device uint2*)w_d) + (size_t)row0 * Kw2;
+        const device bfloat* sc = s_d + (size_t)row0 * Kg;
+        const device bfloat* bi = b_d + (size_t)row0 * Kg;
+        float res[M][RPSG];
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) res[m][r] = 0.0f;
+        for (int k4 = int(lane); k4 < Kw2; k4 += 32) {{
+            const int g = (k4 << 4) >> {gs_shift};
+            float4 wf0[RPSG], wf1[RPSG], wf2[RPSG], wf3[RPSG];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const int rc = ((row0 + r) < N_d) ? r : 0;
+                const uint2 pk = w2[(size_t)rc * Kw2 + k4];
+                const uint a = pk.x, b = pk.y;
+                const float sr = float(sc[(size_t)rc * Kg + g]);
+                const float br = float(bi[(size_t)rc * Kg + g]);
+                wf0[r] = fma(float4(float(a & 15u), float((a >> 4) & 15u), float((a >> 8) & 15u), float((a >> 12) & 15u)), sr, br);
+                wf1[r] = fma(float4(float((a >> 16) & 15u), float((a >> 20) & 15u), float((a >> 24) & 15u), float(a >> 28)), sr, br);
+                wf2[r] = fma(float4(float(b & 15u), float((b >> 4) & 15u), float((b >> 8) & 15u), float((b >> 12) & 15u)), sr, br);
+                wf3[r] = fma(float4(float((b >> 16) & 15u), float((b >> 20) & 15u), float((b >> 24) & 15u), float(b >> 28)), sr, br);
+            }}
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) {{
+                {x_load_4}
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < RPSG; ++r) {{
+                    res[m][r] += dot(x0, wf0[r]) + dot(x1, wf1[r]) + dot(x2, wf2[r]) + dot(x3, wf3[r]);
+                }}
+            }}
+        }}
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const float v = simd_sum(res[m][r]);
+                if (lane == 0u && (row0 + r) < N_d) y_d[(size_t)m * N_d + row0 + r] = {down_out_expr};
+            }}"""
+    elif mode == "u2_fpre":
+        down_body = f"""
+        constexpr int RPSG = {rpsg_d};
+        const int row0 = int(tg_y * NSG + sg) * RPSG;
+        if (row0 >= N_d) return;
+        const int Kw2 = w_d_shape[1] >> 1;
+        const int Kg = s_d_shape[1];
+        const device uint2* w2 = ((const device uint2*)w_d) + (size_t)row0 * Kw2;
+        const device bfloat* sc = s_d + (size_t)row0 * Kg;
+        const device bfloat* bi = b_d + (size_t)row0 * Kg;
+        float res[M][RPSG];
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) res[m][r] = 0.0f;
+        for (int k8 = int(lane); k8 < Kw2; k8 += 32) {{
+            const int g = (k8 << 3) >> {gs_shift};
+            float4 wf0[RPSG], wf1[RPSG];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const int rc = ((row0 + r) < N_d) ? r : 0;
+                const uint2 pk = w2[(size_t)rc * Kw2 + k8];
+                const float sr = float(sc[(size_t)rc * Kg + g]);
+                const float br = float(bi[(size_t)rc * Kg + g]);
+                wf0[r] = fma(float4(as_type<uchar4>(pk.x)), sr, br);
+                wf1[r] = fma(float4(as_type<uchar4>(pk.y)), sr, br);
+            }}
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) {{
+                {x_load_2}
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < RPSG; ++r) {{
+                    res[m][r] += dot(x0, wf0[r]) + dot(x1, wf1[r]);
+                }}
+            }}
+        }}
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const float v = simd_sum(res[m][r]);
+                if (lane == 0u && (row0 + r) < N_d) y_d[(size_t)m * N_d + row0 + r] = {down_out_expr};
+            }}"""
+    elif mode == "u4_fpre":
+        down_body = f"""
+        constexpr int RPSG = {rpsg_d};
+        const int row0 = int(tg_y * NSG + sg) * RPSG;
+        if (row0 >= N_d) return;
+        const int Kw4 = w_d_shape[1] >> 2;
+        const int Kg = s_d_shape[1];
+        const device uint4* w4 = ((const device uint4*)w_d) + (size_t)row0 * Kw4;
+        const device bfloat* sc = s_d + (size_t)row0 * Kg;
+        const device bfloat* bi = b_d + (size_t)row0 * Kg;
+        float res[M][RPSG];
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) res[m][r] = 0.0f;
+        for (int k4 = int(lane); k4 < Kw4; k4 += 32) {{
+            const int g = (k4 << 4) >> {gs_shift};
+            float4 wf0[RPSG], wf1[RPSG], wf2[RPSG], wf3[RPSG];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const int rc = ((row0 + r) < N_d) ? r : 0;
+                const uint4 pk = w4[(size_t)rc * Kw4 + k4];
+                const float sr = float(sc[(size_t)rc * Kg + g]);
+                const float br = float(bi[(size_t)rc * Kg + g]);
+                wf0[r] = fma(float4(as_type<uchar4>(pk.x)), sr, br);
+                wf1[r] = fma(float4(as_type<uchar4>(pk.y)), sr, br);
+                wf2[r] = fma(float4(as_type<uchar4>(pk.z)), sr, br);
+                wf3[r] = fma(float4(as_type<uchar4>(pk.w)), sr, br);
+            }}
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) {{
+                {x_load_4}
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < RPSG; ++r) {{
+                    res[m][r] += dot(x0, wf0[r]) + dot(x1, wf1[r]) + dot(x2, wf2[r]) + dot(x3, wf3[r]);
+                }}
+            }}
+        }}
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const float v = simd_sum(res[m][r]);
+                if (lane == 0u && (row0 + r) < N_d) y_d[(size_t)m * N_d + row0 + r] = {down_out_expr};
+            }}"""
+    elif mode == "u2_hx":
+        down_body = f"""
+        constexpr int RPSG = {rpsg_d};
+        const int row0 = int(tg_y * NSG + sg) * RPSG;
+        if (row0 >= N_d) return;
+        const int Kw2 = w_d_shape[1] >> 1;
+        const int Kg = s_d_shape[1];
+        const device uint2* w2 = ((const device uint2*)w_d) + (size_t)row0 * Kw2;
+        const device bfloat* sc = s_d + (size_t)row0 * Kg;
+        const device bfloat* bi = b_d + (size_t)row0 * Kg;
+        float res[M][RPSG];
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) res[m][r] = 0.0f;
+        for (int k8 = int(lane); k8 < Kw2; k8 += 32) {{
+            const int g = (k8 << 3) >> {gs_shift};
+            float4 xm0[M], xm1[M];
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) {{
+                {x_load_2}
+                xm0[m] = x0; xm1[m] = x1;
+            }}
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const int rc = ((row0 + r) < N_d) ? r : 0;
+                const uint2 pk = w2[(size_t)rc * Kw2 + k8];
+                const float sr = float(sc[(size_t)rc * Kg + g]);
+                const float br = float(bi[(size_t)rc * Kg + g]);
+                const float4 wf0 = fma(float4(as_type<uchar4>(pk.x)), sr, br);
+                const float4 wf1 = fma(float4(as_type<uchar4>(pk.y)), sr, br);
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < M; ++m) {{
+                    res[m][r] += dot(xm0[m], wf0) + dot(xm1[m], wf1);
+                }}
+            }}
+        }}
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const float v = simd_sum(res[m][r]);
+                if (lane == 0u && (row0 + r) < N_d) y_d[(size_t)m * N_d + row0 + r] = {down_out_expr};
+            }}"""
+    else:  # u4_h4
+        down_body = f"""
+        constexpr int RPSG = {rpsg_d};
+        const int row0 = int(tg_y * NSG + sg) * RPSG;
+        if (row0 >= N_d) return;
+        const int Kw4 = w_d_shape[1] >> 2;
+        const int Kg = s_d_shape[1];
+        const device uint4* w4 = ((const device uint4*)w_d) + (size_t)row0 * Kw4;
+        const device bfloat* sc = s_d + (size_t)row0 * Kg;
+        const device bfloat* bi = b_d + (size_t)row0 * Kg;
+        float res[M][RPSG];
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) res[m][r] = 0.0f;
+        for (int k4 = int(lane); k4 < Kw4; k4 += 32) {{
+            const int g = (k4 << 4) >> {gs_shift};
+            half4 wf[RPSG][4];
+            float sr[RPSG], br[RPSG];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const int rc = ((row0 + r) < N_d) ? r : 0;
+                const uint4 pk = w4[(size_t)rc * Kw4 + k4];
+                wf[r][0] = half4(as_type<uchar4>(pk.x));
+                wf[r][1] = half4(as_type<uchar4>(pk.y));
+                wf[r][2] = half4(as_type<uchar4>(pk.z));
+                wf[r][3] = half4(as_type<uchar4>(pk.w));
+                sr[r] = float(sc[(size_t)rc * Kg + g]);
+                br[r] = float(bi[(size_t)rc * Kg + g]);
+            }}
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) {{
+                {x_load_4}
+                const float4 s4 = (x0 + x1) + (x2 + x3);
+                const float xsum = (s4.x + s4.y) + (s4.z + s4.w);
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < RPSG; ++r) {{
+                    const float d = dot(x0, float4(wf[r][0])) + dot(x1, float4(wf[r][1]))
+                                  + dot(x2, float4(wf[r][2])) + dot(x3, float4(wf[r][3]));
+                    res[m][r] = fma(sr[r], d, fma(br[r], xsum, res[m][r]));
+                }}
+            }}
+        }}
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const float v = simd_sum(res[m][r]);
+                if (lane == 0u && (row0 + r) < N_d) y_d[(size_t)m * N_d + row0 + r] = {down_out_expr};
+            }}"""
+
+    if mode == "u2_hx" and down_bits == 8:
+        gate_body = f"""
+        constexpr int RPSG = {rpsg_g};
+        const int row0 = int((tg_y - tg_down) * NSG + sg) * RPSG;
+        if (row0 >= N_g) return;
+        const int K8 = K >> 3;
+        const device uint4* wg4 = ((const device uint4*)w_g) + (size_t)row0 * K8;
+        float res[M][RPSG];
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) res[m][r] = 0.0f;
+        for (int k8 = int(lane); k8 < K8; k8 += 32) {{
+            float4 xm0[M], xm1[M];
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) {{
+                {x_load_2}
+                xm0[m] = x0; xm1[m] = x1;
+            }}
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const int rc = ((row0 + r) < N_g) ? r : 0;
+                const uint4 wpk = wg4[(size_t)rc * K8 + k8];
+                const float4 wf0 = w19_bf16_u2_to_f4(wpk.xy);
+                const float4 wf1 = w19_bf16_u2_to_f4(wpk.zw);
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < M; ++m) {{
+                    res[m][r] += dot(xm0[m], wf0) + dot(xm1[m], wf1);
+                }}
+            }}
+        }}
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const float v = simd_sum(res[m][r]);
+                if (lane == 0u && (row0 + r) < N_g) y_g[(size_t)m * N_g + row0 + r] = {gate_out_expr};
+            }}"""
+    else:
+        gate_body = f"""
+        constexpr int RPSG = {rpsg_g};
+        const int row0 = int((tg_y - tg_down) * NSG + sg) * RPSG;
+        if (row0 >= N_g) return;
+        const int K8 = K >> 3;
+        const device uint4* wg4 = ((const device uint4*)w_g) + (size_t)row0 * K8;
+        float res[M][RPSG];
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) res[m][r] = 0.0f;
+        for (int k8 = int(lane); k8 < K8; k8 += 32) {{
+            float4 wf0[RPSG], wf1[RPSG];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const int rc = ((row0 + r) < N_g) ? r : 0;
+                const uint4 wpk = wg4[(size_t)rc * K8 + k8];
+                wf0[r] = w19_bf16_u2_to_f4(wpk.xy);
+                wf1[r] = w19_bf16_u2_to_f4(wpk.zw);
+            }}
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) {{
+                {x_load_2}
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < RPSG; ++r) {{
+                    res[m][r] += dot(x0, wf0[r]) + dot(x1, wf1[r]);
+                }}
+            }}
+        }}
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m)
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const float v = simd_sum(res[m][r]);
+                if (lane == 0u && (row0 + r) < N_g) y_g[(size_t)m * N_g + row0 + r] = {gate_out_expr};
+            }}"""
+
+    src = f"""
+    constexpr int M = {n_tok};
+    constexpr uint NSG = {n_sg}u;
+    const int K = x_shape[1];
+    const int N_d = w_d_shape[0];
+    const int N_g = w_g_shape[0];
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tg_y = threadgroup_position_in_grid.y;
+    const uint tg_down = uint((N_d + int({rpsg_d}u * NSG) - 1) / int({rpsg_d}u * NSG));
+    if (tg_y < tg_down) {{
+        {down_body}
+    }} else {{
+        {gate_body}
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=(
+            f"m1max_w19_dualgd_{mode}_b{down_bits}_gs{group_size}_m{n_tok}"
+            f"_rd{rpsg_d}_rg{rpsg_g}_s{n_sg}_xh{int(x_is_half)}_hd{int(half_down_out)}_gf{int(gate_f32)}"
+        ),
+        input_names=["x", "w_d", "s_d", "b_d", "w_g"],
+        output_names=["y_g", "y_d"],
+        source=src,
+        header=_W19_DUAL_GD_HEADER,
+    )
+
+
+_W19_DUAL_GD_VARIANTS: dict[str, tuple[str, int, int, int]] = {
+    # variant -> (mode, rpsg_d, rpsg_g, n_sg)
+    "u2_fpre_r2s2": ("u2_fpre", 2, 2, 2),
+    "u2_fpre_r2s4": ("u2_fpre", 2, 2, 4),
+    "u2_fpre_r4s2": ("u2_fpre", 4, 4, 2),
+    "u4_fpre_r2s2": ("u4_fpre", 2, 2, 2),
+    "u4_fpre_r2s4": ("u4_fpre", 2, 2, 4),
+    "u4_fpre_r4s2": ("u4_fpre", 4, 4, 2),
+    "u4_h4_r2s2":   ("u4_h4",   2, 2, 2),
+    "u2_hx_r2s2":   ("u2_hx",   2, 2, 2),
+    "u2_hx_r4s2":   ("u2_hx",   4, 4, 2),
+}
+
+
+def moe_dual_gate_down_q8_bf16(
+    x: mx.array,
+    down_weight: mx.array,
+    down_scales: mx.array,
+    down_biases: mx.array,
+    gate_weight: mx.array,
+    *,
+    group_size: int = 64,
+    bits: int = 8,
+    half_down_out: bool = True,
+    gate_dtype: mx.Dtype = mx.bfloat16,
+    variant: str = "auto",
+) -> tuple[mx.array, mx.array]:
+    """W19-DUAL-GD 1-dispatch dual-dtype `Q8/Q4 routed_down + BF16 router` GEMV (`M = 1..6`).
+
+    Returns `(gate_logits, routed_in)` in ONE single Metal dispatch:
+    - `gate_logits`: `(*x.shape[:-1], N_gate)` in `gate_dtype` (`mx.bfloat16` default or `mx.float32`).
+    - `routed_in`: `(*x.shape[:-1], N_down)` in `mx.float16` (`x_half` directly when `half_down_out=True`)
+      or `mx.bfloat16`.
+    - Accepts BOTH `mx.bfloat16` and `mx.float16` `x` (Day-1 ready for `#344` W19-FP16-NORM-FEED!).
+    - Cleanly falls back to `(x @ gate_weight.T, mx.quantized_matmul(...))` on CPU, `M > 6`, or unsupported configs.
+    """
+    orig_prefix = x.shape[:-1]
+    k_in = int(x.shape[-1])
+    n_tok = int(x.size // max(1, k_in))
+    n_d = int(down_weight.shape[0])
+    n_g = int(gate_weight.shape[0])
+    expected_w_cols = k_in >> (2 if bits == 8 else 3)
+    if (
+        _METAL_AVAILABLE
+        and mx.default_device() == _GPU_DEV
+        and bits in (4, 8)
+        and group_size in (32, 64, 128)
+        and 1 <= n_tok <= 6
+        and x.dtype in (mx.bfloat16, mx.float16)
+        and down_weight.dtype == mx.uint32
+        and down_scales.dtype == mx.bfloat16
+        and down_biases.dtype == mx.bfloat16
+        and gate_weight.dtype == mx.bfloat16
+        and gate_dtype in (mx.bfloat16, mx.float32)
+        and (k_in & 15) == 0
+        and (k_in % group_size) == 0
+        and down_weight.shape[1] == expected_w_cols
+        and down_scales.shape == (n_d, k_in // group_size)
+        and down_biases.shape == (n_d, k_in // group_size)
+        and gate_weight.shape == (n_g, k_in)
+    ):
+        if variant in _W19_DUAL_GD_VARIANTS:
+            mode, rpsg_d, rpsg_g, n_sg = _W19_DUAL_GD_VARIANTS[variant]
+        else:
+            # Wave 20 (W20-DUAL-GD / #353): real M1 Max G13 sweep winners across M=1..6!
+            # M=1..3: u2_hx_r2s2 (1.69x / 1.44x / 1.64x); M=4..6: u2_fpre_r4s2 (1.60x / 1.62x / 1.56x).
+            if bits == 4:
+                mode, rpsg_d, rpsg_g, n_sg = ("u2_fpre", 2, 2, 2)
+            elif n_tok <= 3:
+                mode, rpsg_d, rpsg_g, n_sg = ("u2_hx", 2, 2, 2)
+            else:
+                mode, rpsg_d, rpsg_g, n_sg = ("u2_fpre", 4, 4, 2)
+        if bits == 4:
+            mode = "u2_fpre"
+        tg_d = (n_d + rpsg_d * n_sg - 1) // (rpsg_d * n_sg)
+        tg_g = (n_g + rpsg_g * n_sg - 1) // (rpsg_g * n_sg)
+        gate_f32 = gate_dtype == mx.float32
+        yg, yd = _get_moe_dual_gate_down_kernel(
+            n_tok,
+            bits,
+            group_size,
+            rpsg_d,
+            rpsg_g,
+            n_sg,
+            mode,
+            x.dtype == mx.float16,
+            half_down_out,
+            gate_f32,
+        )(
+            inputs=[mx.contiguous(x.reshape(n_tok, k_in)), down_weight, down_scales, down_biases, gate_weight],
+            grid=(32, (tg_d + tg_g) * n_sg, 1),
+            threadgroup=(32, n_sg, 1),
+            output_shapes=[(*orig_prefix, n_g), (*orig_prefix, n_d)],
+            output_dtypes=[gate_dtype, mx.float16 if half_down_out else mx.bfloat16],
+        )
+        return yg, yd
+    x_bf = x if x.dtype == mx.bfloat16 else x.astype(mx.bfloat16)
+    yg = mx.matmul(x_bf, gate_weight.T)
+    if yg.dtype != gate_dtype:
+        yg = yg.astype(gate_dtype)
+    yd = mx.quantized_matmul(
+        x_bf, down_weight, scales=down_scales, biases=down_biases, transpose=True, group_size=group_size, bits=bits
+    )
+    if half_down_out and yd.dtype != mx.float16:
+        yd = yd.astype(mx.float16)
+    return yg, yd
+
+
+def can_use_dual_gate_down(mlp: Any, x: mx.array) -> bool:
+    """Return True if `mlp` qualifies for W19-DUAL-GD 1-dispatch `Q8/Q4 routed_down + BF16 router` GEMV."""
+    if not _METAL_AVAILABLE or mx.default_device() != _GPU_DEV:
+        return False
+    if x.ndim < 2 or x.dtype not in (mx.bfloat16, mx.float16):
+        return False
+    k_in = int(x.shape[-1])
+    n_tok = int(x.size // max(1, k_in))
+    if not (1 <= n_tok <= 6) or (k_in & 15) != 0:
+        return False
+    gate = getattr(mlp, "gate", None)
+    down = getattr(mlp, "routed_expert_down_proj", None)
+    if gate is None or down is None:
+        return False
+    if getattr(gate, "bias", None) is not None or getattr(down, "bias", None) is not None:
+        return False
+    gw = getattr(gate, "weight", None)
+    dw = getattr(down, "weight", None)
+    ds = getattr(down, "scales", None)
+    db = getattr(down, "biases", None)
+    bits = getattr(down, "bits", None)
+    gs = getattr(down, "group_size", None)
+    mode = getattr(down, "mode", "affine")
+    if (
+        gw is None
+        or dw is None
+        or ds is None
+        or db is None
+        or mode != "affine"
+        or bits not in (4, 8)
+        or gs not in (32, 64, 128)
+        or (k_in % gs) != 0
+    ):
+        return False
+    return (
+        gw.dtype == mx.bfloat16
+        and gw.ndim == 2
+        and int(gw.shape[1]) == k_in
+        and dw.dtype == mx.uint32
+        and ds.dtype == mx.bfloat16
+        and db.dtype == mx.bfloat16
+        and int(dw.shape[1]) == (k_in >> (2 if bits == 8 else 3))
+    )
+
+
+def project_moe_dual_gate_down(
+    mlp: Any,
+    x: mx.array,
+    *,
+    half_down_out: bool = True,
+    gate_dtype: mx.Dtype = mx.bfloat16,
+    variant: str = "auto",
+) -> tuple[mx.array, mx.array]:
+    """Drop-in 1-dispatch helper for `MistralLatentMoE.__call__` returning `(gate_logits, routed_in)`.
+
+    When `half_down_out=True` (default), `routed_in` is already `mx.float16` (`x_half`), allowing
+    `moe_route_and_sort_topk10` to skip its `x_in -> x_half` conversion across ALL `M = 1..6`!
+    """
+    down = mlp.routed_expert_down_proj
+    gate = mlp.gate
+    return moe_dual_gate_down_q8_bf16(
+        x,
+        down.weight,
+        down.scales,
+        down.biases,
+        gate.weight,
+        group_size=int(down.group_size),
+        bits=int(down.bits),
+        half_down_out=half_down_out,
+        gate_dtype=gate_dtype,
+        variant=variant,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -5829,10 +6439,533 @@ def repack_mxfp4_w2_col_major(
     return w_col, s_col
 
 
+@lru_cache(maxsize=1)
+def _get_pack_scales_col_s4_kernel() -> Any:
+    """W20-S4-SCALES-COL: 1-SG-per-(eid,g) lossless 4-bit delta packer for `scales_col [E, K32, N] u8`.
+
+    Encodes each group `(eid, g)` of `N` E8M0 `uint8` scales into:
+    - `s_base [E, K32] uint16`: bit 15 = `has_zero`, low 8 bits = `min_nz` (`0` if all-zero).
+    - `s_col4 [E, K32, N//8] uint32`: 8 x 4-bit offsets (`span <= 15` if zero-free, `<= 14` if zero).
+    - `overflow [E, K32] uint8`: `1` if any group exceeds 4-bit delta span (triggers automatic
+      graceful fallback to uncompressed `uint8` so packing is ALWAYS `0.00e+00` bit-exact!).
+    """
+    src = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint g = threadgroup_position_in_grid.y;
+    const uint eid = threadgroup_position_in_grid.z;
+    const uint K32 = s_col_shape[1];
+    const uint N = s_col_shape[2];
+    const uint N8 = N >> 3;
+    const device uint8_t* row = s_col + ((size_t)eid * K32 + g) * N;
+    device uint* out4 = s_col4 + ((size_t)eid * K32 + g) * N8;
+
+    uint l_min = 256u;
+    uint l_max = 0u;
+    uint l_hz = 0u;
+    for (uint j = lane; j < N8; j += 32u) {
+        const uint2 v2 = ((const device uint2*)row)[j];
+        const uint w0 = v2.x, w1 = v2.y;
+        #pragma unroll
+        for (uint b = 0u; b < 4u; ++b) {
+            const uint s0 = (w0 >> (b << 3)) & 0xFFu;
+            const uint s1 = (w1 >> (b << 3)) & 0xFFu;
+            if (s0 == 0u) l_hz = 1u; else { l_min = min(l_min, s0); l_max = max(l_max, s0); }
+            if (s1 == 0u) l_hz = 1u; else { l_min = min(l_min, s1); l_max = max(l_max, s1); }
+        }
+    }
+    const uint g_min = simd_min(l_min);
+    const uint g_max = simd_max(l_max);
+    const uint g_hz = simd_or(l_hz);
+    const bool all_zero = (g_min == 256u);
+    const uint base = all_zero ? 0u : g_min;
+    const uint span = all_zero ? 0u : (g_max - g_min);
+    const uint max_span = g_hz ? 14u : 15u;
+    const uint ov = (span > max_span) ? 1u : 0u;
+    if (lane == 0u) {
+        s_base[(size_t)eid * K32 + g] = ushort((g_hz ? 0x8000u : 0u) | base);
+        overflow[(size_t)eid * K32 + g] = uint8_t(ov);
+    }
+    for (uint j = lane; j < N8; j += 32u) {
+        const uint2 v2 = ((const device uint2*)row)[j];
+        const uint w0 = v2.x, w1 = v2.y;
+        uint pk = 0u;
+        #pragma unroll
+        for (uint b = 0u; b < 4u; ++b) {
+            const uint s0 = (w0 >> (b << 3)) & 0xFFu;
+            const uint s1 = (w1 >> (b << 3)) & 0xFFu;
+            const uint n0 = g_hz ? (s0 == 0u ? 0u : ((s0 - base + 1u) & 0xFu)) : ((s0 - base) & 0xFu);
+            const uint n1 = g_hz ? (s1 == 0u ? 0u : ((s1 - base + 1u) & 0xFu)) : ((s1 - base) & 0xFu);
+            pk |= (n0 << (b << 2));
+            pk |= (n1 << ((b + 4u) << 2));
+        }
+        out4[j] = pk;
+    }
+    """
+    return mx.fast.metal_kernel(
+        name="m1max_w20_pack_scales_col_s4",
+        input_names=["s_col"],
+        output_names=["s_col4", "s_base", "overflow"],
+        source=src,
+    )
+
+
+def pack_scales_col_s4_lossless(
+    s_col: mx.array,
+) -> tuple[mx.array, mx.array] | None:
+    """Strictly lossless (`0.00e+00`) 2.00x compression of `scales_col [E, K32, N] u8`.
+
+    Returns `(s_col4 [E, K32, N//8] u32, s_base [E, K32] u16)` if EVERY `(eid, g)` group
+    fits within the exact 4-bit delta bijection (`span <= 15` without zeros, `<= 14` with zeros),
+    or `None` if ANY group overflows (allowing caller to keep exact `uint8` `scales_col`).
+    """
+    if s_col.ndim != 3 or s_col.dtype != mx.uint8:
+        return None
+    e_cnt, k32, n_dim = s_col.shape
+    if n_dim == 0 or (n_dim % 8) != 0:
+        return None
+    if _METAL_AVAILABLE and mx.default_device() == _GPU_DEV:
+        s_col4, s_base, overflow = _get_pack_scales_col_s4_kernel()(
+            inputs=[mx.contiguous(s_col)],
+            grid=(32, k32, e_cnt),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(e_cnt, k32, n_dim // 8), (e_cnt, k32), (e_cnt, k32)],
+            output_dtypes=[mx.uint32, mx.uint16, mx.uint8],
+        )
+        any_ov = mx.any(overflow)
+        mx.eval(s_col4, s_base, any_ov)
+        if bool(any_ov.item()):
+            return None
+        return s_col4, s_base
+    s_u32 = s_col.astype(mx.uint32)
+    is_zero = s_u32 == 0
+    has_zero = mx.any(is_zero, axis=-1)
+    nz_for_min = mx.where(is_zero, mx.array(256, dtype=mx.uint32), s_u32)
+    min_nz = mx.min(nz_for_min, axis=-1)
+    max_nz = mx.max(s_u32, axis=-1)
+    all_zero = min_nz == 256
+    base = mx.where(all_zero, mx.array(0, dtype=mx.uint32), min_nz)
+    span = mx.where(all_zero, mx.array(0, dtype=mx.uint32), max_nz - min_nz)
+    max_span = mx.where(has_zero, mx.array(14, dtype=mx.uint32), mx.array(15, dtype=mx.uint32))
+    any_ov = mx.any(span > max_span)
+    mx.eval(any_ov)
+    if bool(any_ov.item()):
+        return None
+    base_exp = base[..., None]
+    hz_exp = has_zero[..., None]
+    nib_nz = mx.where(hz_exp, s_u32 - base_exp + 1, s_u32 - base_exp)
+    nib = mx.where(is_zero, mx.array(0, dtype=mx.uint32), nib_nz) & 0xF
+    nib8 = nib.reshape(e_cnt, k32, n_dim // 8, 8)
+    shifts = mx.array([0, 4, 8, 12, 16, 20, 24, 28], dtype=mx.uint32)
+    s_col4 = mx.sum(nib8 << shifts, axis=-1).astype(mx.uint32)
+    s_base = (
+        mx.where(has_zero, mx.array(0x8000, dtype=mx.uint32), mx.array(0, dtype=mx.uint32)) | base
+    ).astype(mx.uint16)
+    mx.eval(s_col4, s_base)
+    return s_col4, s_base
+
+
+def unpack_scales_col_s4(s_col4: mx.array, s_base: mx.array) -> mx.array:
+    """Exact lossless inverse of `pack_scales_col_s4_lossless`: `[E, K32, N//8] u32, [E, K32] u16` -> `[E, K32, N] u8`."""
+    e_cnt, k32, n8 = s_col4.shape
+    shifts = mx.array([0, 4, 8, 12, 16, 20, 24, 28], dtype=mx.uint32)
+    nibs = ((s_col4[..., None] >> shifts) & 0xF).reshape(e_cnt, k32, n8 * 8)
+    sb_u32 = s_base.astype(mx.uint32)[..., None]
+    base = sb_u32 & 0xFF
+    hz = (sb_u32 & 0x8000) != 0
+    val_hz = mx.where(nibs == 0, mx.array(0, dtype=mx.uint32), base + nibs - 1)
+    val_no = base + nibs
+    return mx.where(hz, val_hz, val_no).astype(mx.uint8)
+
+
+def _get_w2_scales_base(sw: Any) -> mx.array | None:
+    try:
+        return object.__getattribute__(sw, "__dict__").get("_m1max_w2_scales_base", None)
+    except AttributeError:
+        return getattr(sw, "_m1max_w2_scales_base", None)
+
+
+def _get_w2_scales_s4_fast(sw: Any) -> bool:
+    """Return True if `sw`'s `s_col4` has NO `e==0` and `max_e < 241` (`max(s_base) < 226`, 29/29 95B layers!)."""
+    try:
+        return bool(object.__getattribute__(sw, "__dict__").get("_m1max_w2_scales_s4_fast", False))
+    except AttributeError:
+        return bool(getattr(sw, "_m1max_w2_scales_s4_fast", False))
+
+
+def is_scales_s4_fast(s_base: mx.array | None) -> bool:
+    """One-time load/pack check: `max(s_base) < 226` <=> 0 zero scales AND `max_e <= 240 < 241`."""
+    if s_base is None or s_base.size == 0:
+        return False
+    mv = mx.max(s_base)
+    mx.eval(mv)
+    return int(mv.item()) < 226
+
+
+@lru_cache(maxsize=1)
+def _get_pack_w1_scales_s2_kernel() -> Any:
+    """W21-W1-S2-PACK (`#367/#374`): 1-thread-per-row lossless 2-bit `12+12` `uint2` packer for `w1.scales`.
+
+    Packs `[E, N, K32] u8` (`1 <= K32 <= 24`) -> `[E, N, 2] u32` (`8 B/row`, `3.00x` smaller at `K32=24`
+    = `-966 MiB` wired GPU RAM across all 29/29 real 95B layers!):
+    - `word0`: bits `0..7` = `base` (`1..237`), bits `8..31` = `g=0..11` (`12 x 2b`)
+    - `word1`: bits `0..7` = `base` (duplicated -> 1 live `uint` reg in prefill MMA!), bits `8..31` = `g=12..23` (`12 x 2b`)
+    - `overflow [E, N] u8`: `1` if `min==0` or `span > 3` or `max >= 241` -> graceful `None` fallback.
+    """
+    src = """
+    const uint n = thread_position_in_grid.x;
+    const uint eid = thread_position_in_grid.y;
+    const uint N = scales_shape[1];
+    const uint K32 = scales_shape[2];
+    if (n >= N) return;
+    const size_t r_idx = (size_t)eid * N + n;
+    const device uint8_t* row = scales + r_idx * K32;
+    uint mn = 256u, mx_v = 0u;
+    for (uint g = 0u; g < K32; ++g) {
+        const uint s = uint(row[g]);
+        mn = min(mn, s);
+        mx_v = max(mx_v, s);
+    }
+    const uint ov = (mn == 0u || (mx_v - mn) > 3u || mx_v >= 241u) ? 1u : 0u;
+    uint w0 = mn & 0xFFu;
+    uint w1 = w0;
+    const uint g_lim0 = min(12u, K32);
+    for (uint g = 0u; g < g_lim0; ++g) {
+        w0 |= ((uint(row[g]) - mn) & 3u) << (8u + (g << 1));
+    }
+    for (uint g = 12u; g < K32; ++g) {
+        w1 |= ((uint(row[g]) - mn) & 3u) << (8u + ((g - 12u) << 1));
+    }
+    device uint* out2 = s_w1_s2 + r_idx * 2u;
+    out2[0] = w0;
+    out2[1] = w1;
+    overflow[r_idx] = uint8_t(ov);
+    """
+    return mx.fast.metal_kernel(
+        name="m1max_w21_pack_w1_scales_s2",
+        input_names=["scales"],
+        output_names=["s_w1_s2", "overflow"],
+        source=src,
+    )
+
+
+def pack_w1_scales_s2_lossless(scales: mx.array) -> mx.array | None:
+    """Strictly lossless (`0.00e+00`) 3.00x compression of `w1.scales [E, N, K32] u8` (`K32 <= 24`).
+
+    Returns `[E, N, 2] uint32` (`uint2` duplicated-base `12+12` layout) if EVERY row has
+    `min >= 1`, `max - min <= 3`, and `max <= 240` (proven `100.000%` across ALL `60,817,408`
+    rows of all 29/29 real 95B MoE layers, `#367`!), or `None` if ANY row overflows.
+    """
+    if scales.ndim != 3 or scales.dtype != mx.uint8:
+        return None
+    e_cnt, n_dim, k32 = scales.shape
+    if n_dim == 0 or k32 == 0 or k32 > 24:
+        return None
+    if _METAL_AVAILABLE and mx.default_device() == _GPU_DEV:
+        gx = ((n_dim + 127) // 128) * 128
+        s_w1_s2, overflow = _get_pack_w1_scales_s2_kernel()(
+            inputs=[mx.contiguous(scales)],
+            grid=(gx, e_cnt, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(e_cnt, n_dim, 2), (e_cnt, n_dim)],
+            output_dtypes=[mx.uint32, mx.uint8],
+        )
+        any_ov = mx.any(overflow)
+        mx.eval(s_w1_s2, any_ov)
+        if bool(any_ov.item()):
+            return None
+        return s_w1_s2
+    s_u32 = scales.astype(mx.uint32)
+    mn = mx.min(s_u32, axis=-1)
+    mx_v = mx.max(s_u32, axis=-1)
+    any_ov = mx.any((mn == 0) | ((mx_v - mn) > 3) | (mx_v >= 241))
+    mx.eval(any_ov)
+    if bool(any_ov.item()):
+        return None
+    d = s_u32 - mn[..., None]
+    g0 = min(12, k32)
+    sh0 = mx.array([2 * i for i in range(g0)], dtype=mx.uint32)
+    w0 = mn | (mx.sum(d[..., :g0] << sh0, axis=-1) << 8)
+    if k32 > 12:
+        sh1 = mx.array([2 * i for i in range(k32 - 12)], dtype=mx.uint32)
+        w1 = mn | (mx.sum(d[..., 12:k32] << sh1, axis=-1) << 8)
+    else:
+        w1 = mn
+    out = mx.stack([w0, w1], axis=-1).astype(mx.uint32)
+    mx.eval(out)
+    return out
+
+
+def unpack_w1_scales_s2(s_w1_s2: mx.array, k32: int = 24) -> mx.array:
+    """Exact lossless inverse of `pack_w1_scales_s2_lossless`: `[E, N, 2] u32` -> `[E, N, k32] u8`."""
+    assert 1 <= k32 <= 24
+    w0 = s_w1_s2[..., 0:1]
+    base = w0 & 0xFF
+    g0 = min(12, k32)
+    sh0 = mx.array([8 + 2 * i for i in range(g0)], dtype=mx.uint32)
+    p0 = base + ((w0 >> sh0) & 3)
+    if k32 <= 12:
+        return p0.astype(mx.uint8)
+    w1 = s_w1_s2[..., 1:2]
+    sh1 = mx.array([8 + 2 * i for i in range(k32 - 12)], dtype=mx.uint32)
+    p1 = (w1 & 0xFF) + ((w1 >> sh1) & 3)
+    return mx.concatenate([p0, p1], axis=-1).astype(mx.uint8)
+
+
+def _is_w1_scales_s2(sw: Any) -> bool:
+    try:
+        return bool(object.__getattribute__(sw, "__dict__").get("_m1max_w1_scales_s2", False))
+    except AttributeError:
+        return bool(getattr(sw, "_m1max_w1_scales_s2", False))
+
+
+def check_switch_mlp_w1_scales_s2_eligibility(module: Any) -> dict[str, Any]:
+    """Inspect a SwitchMLP's `w1.scales` for lossless 2-bit `uint2` (`3.00x`) packing eligibility."""
+    sw, slots = unwrap_mxfp4_switch_mlp(module)
+    if slots is not None:
+        return {"eligible": False, "reason": "offloaded"}
+    w1 = getattr(sw, "w1", None)
+    if w1 is None or not hasattr(w1, "scales") or not hasattr(w1, "weight"):
+        return {"eligible": False, "reason": "no_w1_scales"}
+    sc = w1.scales
+    in_dim = int(w1.weight.shape[2]) * 8
+    k32 = in_dim // 32
+    if _is_w1_scales_s2(sw) and sc.dtype == mx.uint32:
+        raw_bytes = int(sc.shape[0]) * int(sc.shape[1]) * k32
+        return {
+            "eligible": True,
+            "already_s2": True,
+            "overflow_rows": 0,
+            "total_rows": int(sc.shape[0] * sc.shape[1]),
+            "bytes_saved": int(raw_bytes - sc.nbytes),
+        }
+    if sc.ndim != 3 or sc.dtype != mx.uint8 or sc.shape[2] > 24:
+        return {"eligible": False, "reason": f"unexpected_scales_{sc.dtype}_{sc.shape}"}
+    s_u32 = sc.astype(mx.uint32)
+    mn = mx.min(s_u32, axis=-1)
+    mx_v = mx.max(s_u32, axis=-1)
+    ov = (mn == 0) | ((mx_v - mn) > 3) | (mx_v >= 241)
+    m_span = mx.max(mx_v - mn)
+    m_base = mx.max(mn)
+    z_rows = mx.sum((mn == 0).astype(mx.uint32))
+    ov_rows = mx.sum(ov.astype(mx.uint32))
+    mx.eval(m_span, m_base, z_rows, ov_rows)
+    ov_i = int(ov_rows.item())
+    raw_bytes = int(sc.nbytes)
+    s2_bytes = int(sc.shape[0]) * int(sc.shape[1]) * 8
+    return {
+        "eligible": ov_i == 0,
+        "already_s2": False,
+        "max_span": int(m_span.item()),
+        "max_base": int(m_base.item()),
+        "zero_rows": int(z_rows.item()),
+        "overflow_rows": ov_i,
+        "total_rows": int(sc.shape[0] * sc.shape[1]),
+        "bytes_saved": int(raw_bytes - s2_bytes) if ov_i == 0 else 0,
+    }
+
+
+def repack_switch_mlp_w1_scales_s2(module: Any) -> bool:
+    """In-place GPU lossless 2-bit `uint2` packing of `w1.scales [E, N, K32] u8 -> [E, N, 2] u32` (`-966 MiB`/29L!).
+
+    - Idempotent (returns `True` immediately if already packed).
+    - Automatically keeps exact `uint8` and returns `False` if ANY row overflows `span<=3 / min>=1 / max<=240`.
+    - Skips offloaded/non-resident modules (`slots is not None`) and non-MXFP4 modules safely.
+    - Works seamlessly across BOTH decode (`w1_u8mask`) AND prefill (`mxfp4_prefill_mma_w1_crelu2`) AND CPU fallback!
+    """
+    sw, slots = unwrap_mxfp4_switch_mlp(module)
+    if slots is not None:
+        return False
+    if _is_w1_scales_s2(sw):
+        return True
+    w1_ok, _w2_ok, in_dim, hid_dim, w1, _w2, _w1w, w1_s, _w2w, _w2s, _cs = _get_mxfp4_sw_info(sw)
+    if not (w1_ok and (in_dim // 32) <= 24 and w1_s is not None and w1_s.dtype == mx.uint8):
+        return False
+    packed = pack_w1_scales_s2_lossless(w1_s)
+    if packed is None:
+        return False
+    w1.scales = packed
+    object.__setattr__(sw, "_m1max_w1_scales_s2", True)
+    try:
+        object.__getattribute__(sw, "__dict__").pop("_m1max_qsl_info", None)
+    except AttributeError:
+        pass
+    return True
+
+
+@lru_cache(maxsize=1)
+def _get_pack_scales_col_s2_kernel() -> Any:
+    """W21-W2-S2: 1-SG-per-(eid,g) lossless 2-bit delta packer for `scales_col [E, K32, N] u8` (`max_span<=3`, `4.00x`!)."""
+    src = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint g = threadgroup_position_in_grid.y;
+    const uint eid = threadgroup_position_in_grid.z;
+    const uint K32 = s_col_shape[1];
+    const uint N = s_col_shape[2];
+    const uint N16 = N >> 4;
+    const device uint8_t* row = s_col + ((size_t)eid * K32 + g) * N;
+    device uint* out2 = s_col2 + ((size_t)eid * K32 + g) * N16;
+
+    uint l_min = 256u, l_max = 0u;
+    for (uint j = lane; j < N16; j += 32u) {
+        const uint4 v4 = ((const device uint4*)row)[j];
+        const uint ws[4] = { v4.x, v4.y, v4.z, v4.w };
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint wv = ws[wi];
+            #pragma unroll
+            for (uint b = 0u; b < 4u; ++b) {
+                const uint s = (wv >> (b << 3)) & 0xFFu;
+                l_min = min(l_min, s);
+                l_max = max(l_max, s);
+            }
+        }
+    }
+    const uint g_min = simd_min(l_min);
+    const uint g_max = simd_max(l_max);
+    const uint ov = (g_min == 0u || (g_max - g_min) > 3u || g_max >= 241u) ? 1u : 0u;
+    if (lane == 0u) {
+        s_base[(size_t)eid * K32 + g] = ushort(g_min & 0xFFu);
+        overflow[(size_t)eid * K32 + g] = uint8_t(ov);
+    }
+    for (uint j = lane; j < N16; j += 32u) {
+        const uint4 v4 = ((const device uint4*)row)[j];
+        const uint ws[4] = { v4.x, v4.y, v4.z, v4.w };
+        uint pk = 0u;
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint wv = ws[wi];
+            #pragma unroll
+            for (uint b = 0u; b < 4u; ++b) {
+                const uint s = (wv >> (b << 3)) & 0xFFu;
+                pk |= (((s - g_min) & 3u) << (((wi << 2) + b) << 1));
+            }
+        }
+        out2[j] = pk;
+    }
+    """
+    return mx.fast.metal_kernel(
+        name="m1max_w21_pack_scales_col_s2",
+        input_names=["s_col"],
+        output_names=["s_col2", "s_base", "overflow"],
+        source=src,
+    )
+
+
+def pack_scales_col_s2_lossless(
+    s_col: mx.array,
+) -> tuple[mx.array, mx.array] | None:
+    """Strictly lossless (`0.00e+00`) 4.00x compression of `scales_col [E, K32, N] u8` (`max_span<=3`, `0` zeros, `max<=240`).
+
+    Eligible on 9/29 real 95B MoE layers (`#360`: `-182 MiB` more RAM beyond `s4`, 1 `ushort` load/8 cols!).
+    Returns `(s_col2 [E, K32, N//16] u32, s_base [E, K32] u16)` or `None` if ANY group overflows.
+    """
+    if s_col.ndim != 3 or s_col.dtype != mx.uint8:
+        return None
+    e_cnt, k32, n_dim = s_col.shape
+    if n_dim == 0 or (n_dim % 16) != 0:
+        return None
+    if _METAL_AVAILABLE and mx.default_device() == _GPU_DEV:
+        s_col2, s_base, overflow = _get_pack_scales_col_s2_kernel()(
+            inputs=[mx.contiguous(s_col)],
+            grid=(32, k32, e_cnt),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(e_cnt, k32, n_dim // 16), (e_cnt, k32), (e_cnt, k32)],
+            output_dtypes=[mx.uint32, mx.uint16, mx.uint8],
+        )
+        any_ov = mx.any(overflow)
+        mx.eval(s_col2, s_base, any_ov)
+        if bool(any_ov.item()):
+            return None
+        return s_col2, s_base
+    s_u32 = s_col.astype(mx.uint32)
+    mn = mx.min(s_u32, axis=-1)
+    mx_v = mx.max(s_u32, axis=-1)
+    any_ov = mx.any((mn == 0) | ((mx_v - mn) > 3) | (mx_v >= 241))
+    mx.eval(any_ov)
+    if bool(any_ov.item()):
+        return None
+    d = (s_u32 - mn[..., None]).reshape(e_cnt, k32, n_dim // 16, 16)
+    sh16 = mx.array([2 * i for i in range(16)], dtype=mx.uint32)
+    s_col2 = mx.sum(d << sh16, axis=-1).astype(mx.uint32)
+    s_base = mn.astype(mx.uint16)
+    mx.eval(s_col2, s_base)
+    return s_col2, s_base
+
+
+def unpack_scales_col_s2(s_col2: mx.array, s_base: mx.array) -> mx.array:
+    """Exact lossless inverse of `pack_scales_col_s2_lossless`: `[E, K32, N//16] u32, [E, K32] u16` -> `[E, K32, N] u8`."""
+    e_cnt, k32, n16 = s_col2.shape
+    sh16 = mx.array([2 * i for i in range(16)], dtype=mx.uint32)
+    d = ((s_col2[..., None] >> sh16) & 3).reshape(e_cnt, k32, n16 * 16)
+    return ((s_base.astype(mx.uint32)[..., None] & 0xFF) + d).astype(mx.uint8)
+
+
+def check_switch_mlp_scales_s4_eligibility(module: Any) -> dict[str, Any]:
+    """Inspect a SwitchMLP's `w2.scales` for lossless 4-bit `s_col4` packing eligibility.
+
+    Works on BOTH row-major `[E, N, K32] u8` and column-major `[E, K32, N] u8` (or already
+    packed `s_col4`!). Returns `eligible`, `already_s4`, `max_span`, `zero_groups`,
+    `overflow_groups`, `total_groups`, and `bytes_saved`.
+    """
+    sw, slots = unwrap_mxfp4_switch_mlp(module)
+    if slots is not None:
+        return {"eligible": False, "reason": "offloaded"}
+    s_base = _get_w2_scales_base(sw)
+    w2 = getattr(sw, "w2", None)
+    if w2 is None or not hasattr(w2, "scales"):
+        return {"eligible": False, "reason": "no_w2_scales"}
+    sc = w2.scales
+    if _is_w2_col_major(sw) and s_base is not None and sc.dtype == mx.uint32:
+        e_cnt, k32, n_pk = sc.shape
+        n_dim = int(w2.weight.shape[2]) * 8
+        raw_bytes = e_cnt * k32 * n_dim
+        s_bytes = sc.nbytes + s_base.nbytes
+        return {
+            "eligible": True,
+            "already_s4": n_pk == (n_dim // 8),
+            "already_s2": n_pk == (n_dim // 16),
+            "overflow_groups": 0,
+            "total_groups": int(e_cnt * k32),
+            "bytes_saved": int(raw_bytes - s_bytes),
+        }
+    if sc.ndim != 3 or sc.dtype != mx.uint8:
+        return {"eligible": False, "reason": f"unexpected_scales_{sc.dtype}_{sc.shape}"}
+    s_col = sc if _is_w2_col_major(sw) else mx.swapaxes(sc, 1, 2)
+    e_cnt, k32, n_dim = s_col.shape
+    if (n_dim % 8) != 0:
+        return {"eligible": False, "reason": "n_not_div8"}
+    s_u32 = s_col.astype(mx.uint32)
+    is_zero = s_u32 == 0
+    has_zero = mx.any(is_zero, axis=-1)
+    nz_for_min = mx.where(is_zero, mx.array(256, dtype=mx.uint32), s_u32)
+    min_nz = mx.min(nz_for_min, axis=-1)
+    max_nz = mx.max(s_u32, axis=-1)
+    all_zero = min_nz == 256
+    span = mx.where(all_zero, mx.array(0, dtype=mx.uint32), max_nz - min_nz)
+    max_span_lim = mx.where(has_zero, mx.array(14, dtype=mx.uint32), mx.array(15, dtype=mx.uint32))
+    ov = span > max_span_lim
+    m_span = mx.max(span)
+    z_grps = mx.sum(has_zero.astype(mx.uint32))
+    ov_grps = mx.sum(ov.astype(mx.uint32))
+    mx.eval(m_span, z_grps, ov_grps)
+    ov_i = int(ov_grps.item())
+    raw_bytes = e_cnt * k32 * n_dim
+    s4_bytes = e_cnt * k32 * (n_dim // 2) + e_cnt * k32 * 2
+    return {
+        "eligible": ov_i == 0,
+        "already_s4": False,
+        "max_span": int(m_span.item()),
+        "zero_groups": int(z_grps.item()),
+        "overflow_groups": ov_i,
+        "total_groups": int(e_cnt * k32),
+        "bytes_saved": int(raw_bytes - s4_bytes) if ov_i == 0 else 0,
+    }
+
+
 def unpack_mxfp4_w2_col_to_row(
-    w_col: mx.array, s_col: mx.array
+    w_col: mx.array, s_col: mx.array, s_base: mx.array | None = None
 ) -> tuple[mx.array, mx.array]:
-    """Exact inverse of `repack_mxfp4_w2_col_major`: `[E, K, N//8] u32, [E, K//32, N] u8` -> row-major."""
+    """Exact inverse of `repack_mxfp4_w2_col_major`: `[E, K, N//8] u32, [E, K//32, N] u8` (or `s_col4 + s_base`) -> row-major."""
     e_cnt, k_dim, n8 = w_col.shape
     n_dim = n8 * 8
     if _METAL_AVAILABLE and mx.default_device() == _GPU_DEV:
@@ -5847,7 +6980,11 @@ def unpack_mxfp4_w2_col_to_row(
         )
     else:
         w_row = _transpose_mxfp4_nibbles_cpu(w_col)
-    s_row = mx.contiguous(mx.swapaxes(s_col, 1, 2))
+    if s_base is not None and s_col.dtype == mx.uint32:
+        s_u8 = unpack_scales_col_s2(s_col, s_base) if s_col.shape[2] == (n_dim // 16) else unpack_scales_col_s4(s_col, s_base)
+    else:
+        s_u8 = s_col
+    s_row = mx.contiguous(mx.swapaxes(s_u8, 1, 2))
     return w_row, s_row
 
 
@@ -5858,54 +6995,122 @@ def _is_w2_col_major(sw: Any) -> bool:
         return bool(getattr(sw, "_m1max_w2_col_major", False))
 
 
-def repack_switch_mlp_w2_col_major(module: Any) -> bool:
+def repack_switch_mlp_w2_col_major(
+    module: Any,
+    *,
+    pack_scales_s4: bool = False,
+    pack_scales_s2: bool = False,
+    pack_w1_scales_s2: bool = False,
+) -> bool:
     """In-place GPU repack of a resident MXFP4 `SwitchClampedReLU2MLP`'s `w2` to column-major.
 
     - Works on BOTH all 28 trunk routed MoE layers AND 1L `mtp_layers.0.experts`!
-    - Idempotent (calling twice returns `True` immediately as a no-op).
+    - Idempotent (calling twice returns `True` immediately as a no-op; calling again with
+      `pack_scales_s4=True` / `pack_scales_s2=True` / `pack_w1_scales_s2=True` cleanly upgrades!).
+    - When `pack_w1_scales_s2=True` (`W21-W1-S2-PACK`, `#367/#374`): compresses `w1.scales` `3.00x`
+      into lossless duplicated-base `12+12` `uint2` (`-966 MiB` wired RAM across 29/29 real 95B layers!).
+    - When `pack_scales_s2=True` (`W21-W2-S2`, `#360`): compresses `w2.scales_col` `4.00x` on
+      `max_span <= 3` layers (falling back to `s4` if `pack_scales_s4=True`, else `uint8`).
+    - When `pack_scales_s4=True` (`W20-S4-SCALES-COL`, `#352/#360`): compresses `w2.scales_col` `2.00x`
+      (`-728 MiB` wired RAM across 29/29 real 95B layers; auto-enables branchless `s4_fast` when `max(s_base)<226`).
     - Skips offloaded/non-resident modules (`slots is not None`) and non-MXFP4 modules safely.
-    - `0 B` steady-state extra RAM (`mx.eval` completes and replaces `w2.weight`/`w2.scales`
-      per layer so peak temporary RAM during load is only 1 layer = ~0.85 GiB!).
     """
     sw, slots = unwrap_mxfp4_switch_mlp(module)
     if slots is not None:
         return False
     if _is_w2_col_major(sw):
+        if (pack_scales_s2 or pack_scales_s4) and _get_w2_scales_base(sw) is None:
+            w2 = getattr(sw, "w2", None)
+            if w2 is not None and getattr(w2, "scales", None) is not None and w2.scales.dtype == mx.uint8:
+                packed = pack_scales_col_s2_lossless(w2.scales) if pack_scales_s2 else None
+                if packed is None and pack_scales_s4:
+                    packed = pack_scales_col_s4_lossless(w2.scales)
+                if packed is not None:
+                    s2_col_pk, s2_base = packed
+                    w2.scales = s2_col_pk
+                    object.__setattr__(sw, "_m1max_w2_scales_base", s2_base)
+                    object.__setattr__(sw, "_m1max_w2_scales_s4_fast", is_scales_s4_fast(s2_base))
+                    try:
+                        object.__getattribute__(sw, "__dict__").pop("_m1max_qsl_info", None)
+                    except AttributeError:
+                        pass
+        if pack_w1_scales_s2:
+            repack_switch_mlp_w1_scales_s2(sw)
         return True
     w1_ok, w2_ok, in_dim, hid_dim, _w1, w2, _w1w, _w1s, w2_w, w2_s, _cs = _get_mxfp4_sw_info(sw)
     if not (w1_ok and w2_ok and (in_dim % 32) == 0 and (hid_dim % 32) == 0):
         return False
     w2_col, s2_col = repack_mxfp4_w2_col_major(w2_w, w2_s)
     mx.eval(w2_col, s2_col)
+    s2_base: mx.array | None = None
+    if pack_scales_s2:
+        packed = pack_scales_col_s2_lossless(s2_col)
+        if packed is not None:
+            s2_col, s2_base = packed
+    if s2_base is None and pack_scales_s4:
+        packed = pack_scales_col_s4_lossless(s2_col)
+        if packed is not None:
+            s2_col, s2_base = packed
     w2.weight = w2_col
     w2.scales = s2_col
     object.__setattr__(sw, "_m1max_w2_col_major", True)
+    if s2_base is not None:
+        object.__setattr__(sw, "_m1max_w2_scales_base", s2_base)
+        object.__setattr__(sw, "_m1max_w2_scales_s4_fast", is_scales_s4_fast(s2_base))
     try:
         object.__getattribute__(sw, "__dict__").pop("_m1max_qsl_info", None)
     except AttributeError:
         pass
+    if pack_w1_scales_s2:
+        repack_switch_mlp_w1_scales_s2(sw)
     return True
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=64)
 def _get_mxfp4_w1_u8mask_w17_kernel(
     n_sg: int = 4,
     use_perm: bool = True,
+    s2_scales: bool = False,
+    use_xsh: bool = False,
 ) -> Any:
-    """W17-SPARSE-MOE-W2 zero-barrier, zero-TG-SRAM, zero-atomic `w1 + crelu2 + nz_mask_u8` kernel.
+    """W17/W21-SPARSE-MOE-W2 `w1 + crelu2 + nz_mask_u8` kernel (`0.00e+00`!).
 
-    Evolves `u4_g32_w15_perm_allhalf_s2` `w1`: each simdgroup computes 8 contiguous rows and
-    emits 1 exact `uint8` bitmask byte via 1-cycle `simd_or(my_bits)`. Because 4 consecutive
-    bytes on little-endian Apple Silicon ARE 1 exact `uint32` word per 32-neuron MXFP4 group `g`,
-    `w1` needs ZERO `threadgroup_barrier`, ZERO TG SRAM, ZERO atomics, ZERO extra dispatches,
-    and is 100% `mx.compile`-pure (`0.998-1.041x W15_w1`, `0.00e+00` bit-exact!).
+    - W21 (`s2_scales=True`): reads lossless duplicated-base `12+12` `uint2` `w1.scales` (`3.00x`
+      smaller = `-966 MiB` wired GPU RAM across 29/29 95B layers!) ONCE before `for (g)` ->
+      ZERO `s_r0[g]` loads inside K-loop, `-2` pointer regs, branchless `s14_fast`, `0.00e+00`!
+    - Optional `use_xsh=True`: cooperatively caches `x` (`<= 768` half = `1.5 KiB` TG SRAM) for
+      clean G13 A/B (1-cycle TG-SRAM `a` broadcast across `n_sg in (4, 8)`!).
     """
-    assert n_sg in (2, 4)
+    assert n_sg in (2, 4, 8)
     inputs = ["x", "w", "scales", "inds"]
     if use_perm:
         inputs.append("perm")
     inputs.extend(["clamp_scale", "meta"])
     slot_expr = "uint(perm[threadgroup_position_in_grid.y])" if use_perm else "threadgroup_position_in_grid.y"
+    if use_xsh:
+        xsh_decl = f"""
+    threadgroup halfx8 x_sh[96];
+    const uint tid_tg = sg * 32u + lane;
+    const device halfx8* x_src8 = (const device halfx8*)(x + (size_t)(slot / meta[0]) * K);
+    const uint K8 = K >> 3;
+    for (uint xi = tid_tg; xi < K8; xi += {n_sg * 32}u) x_sh[xi] = x_src8[xi];
+    threadgroup_barrier(mem_flags::mem_threadgroup);"""
+        hp_decl = "const threadgroup halfx8* hp = x_sh;"
+    else:
+        xsh_decl = ""
+        hp_decl = "const device halfx8* hp = (const device halfx8*)(x + (size_t)(slot / meta[0]) * K);"
+    if s2_scales:
+        s_decl = """const device uint2* s2_ptr = (const device uint2*)scales;
+    const uint2 s2_0 = s2_ptr[r_idx];
+    const uint2 s2_1 = s2_ptr[r_idx + ((row0 + 1u < N) ? 1u : 0u)];"""
+        sc_loop_load = """const float sc0 = w1_s2_12x12_sc(s2_0, g);
+        const float sc1 = w1_s2_12x12_sc(s2_1, g);"""
+    else:
+        s_decl = "const device uint8_t* s_r0 = scales + r_idx * K32;"
+        sc_loop_load = """const uint su0 = uint(s_r0[g]);
+        const uint su1 = uint(s_r0[r1_off + g]);
+        const float sc0 = (su0 == 0u) ? 0.0f : as_type<float>((su0 + 14u) << 23);
+        const float sc1 = (su1 == 0u) ? 0.0f : as_type<float>((su1 + 14u) << 23);"""
     src = f"""
     constexpr uint N_SG = {n_sg}u;
     constexpr uint K32 = K >> 5;
@@ -5917,21 +7122,21 @@ def _get_mxfp4_w1_u8mask_w17_kernel(
     const uint sg_row0 = sub_id << 1;
     const uint sg_global = threadgroup_position_in_grid.x * N_SG + sg;
     const uint row0 = (sg_global << 3) + sg_row0;
-    if (row0 >= N) return;
     const uint slot = {slot_expr};
-    const device halfx8* hp = (const device halfx8*)(x + (size_t)(slot / meta[0]) * K);
+    {xsh_decl}
+    if (row0 >= N) return;
+    {hp_decl}
     const uint eid = inds[slot];
     const size_t r_idx = (size_t)eid * N + row0;
     const device uint4* w_r0 = ((const device uint4*)w) + r_idx * K32;
-    const device uint8_t* s_r0 = scales + r_idx * K32;
+    {s_decl}
     const size_t r1_off = (row0 + 1u < N) ? (size_t)K32 : 0u;
 
     float acc0 = 0.0f, acc1 = 0.0f;
     for (uint g = sub_lane; g < K32; g += 8u) {{
-        const uint4 pk0 = w_r0[g]; const uint su0 = uint(s_r0[g]);
-        const uint4 pk1 = w_r0[r1_off + g]; const uint su1 = uint(s_r0[r1_off + g]);
-        const float sc0 = (su0 == 0u) ? 0.0f : as_type<float>((su0 + 14u) << 23);
-        const float sc1 = (su1 == 0u) ? 0.0f : as_type<float>((su1 + 14u) << 23);
+        const uint4 pk0 = w_r0[g];
+        const uint4 pk1 = w_r0[r1_off + g];
+        {sc_loop_load}
         const uint g4 = g << 2;
         float d0, d1;
         {{ halfx8 a = hp[g4];      d0  = fp4_dot8_zlsu_raw_fma_h4(pk0.x, a.lo, a.hi); d1  = fp4_dot8_zlsu_raw_fma_h4(pk1.x, a.lo, a.hi); }}
@@ -5973,7 +7178,7 @@ def _get_mxfp4_w1_u8mask_w17_kernel(
     }}
     """
     return mx.fast.metal_kernel(
-        name=f"m1max_w17_w1_u8mask_s{n_sg}_pm{int(use_perm)}",
+        name=f"m1max_w21_w1_u8mask_s{n_sg}_pm{int(use_perm)}_s2{int(s2_scales)}_x{int(use_xsh)}",
         input_names=inputs,
         output_names=["out_h", "nz_mask_u8"],
         source=src,
@@ -6037,6 +7242,100 @@ inline float4 sp_fma_e8m0_f4(float4 g, uchar4 e, float4 acc) {
     return fma(g, sp_e8m0_f4(e), acc);
 }
 
+inline float4 sp_fma_e8m0_s14_f4_s4(float4 g, uint pk16, uint sb, float4 acc) {
+    const uint base = sb & 0xFFu;
+    const uint n0 = pk16 & 0xFu;
+    const uint n1 = (pk16 >> 4) & 0xFu;
+    const uint n2 = (pk16 >> 8) & 0xFu;
+    const uint n3 = (pk16 >> 12) & 0xFu;
+    if ((sb & 0x8000u) == 0u) {
+        if (base < 226u) {
+            const uint b14 = base + 14u;
+            const float4 sc = float4(
+                as_type<float>((b14 + n0) << 23),
+                as_type<float>((b14 + n1) << 23),
+                as_type<float>((b14 + n2) << 23),
+                as_type<float>((b14 + n3) << 23)
+            );
+            return fma(g, sc, acc);
+        }
+        return float4(
+            acc.x + sp_mul_e8m0_s14(g.x, base + n0),
+            acc.y + sp_mul_e8m0_s14(g.y, base + n1),
+            acc.z + sp_mul_e8m0_s14(g.z, base + n2),
+            acc.w + sp_mul_e8m0_s14(g.w, base + n3)
+        );
+    }
+    if (base < 227u) {
+        const uint b13 = base + 13u;
+        const float4 sc = float4(
+            n0 == 0u ? 0.0f : as_type<float>((b13 + n0) << 23),
+            n1 == 0u ? 0.0f : as_type<float>((b13 + n1) << 23),
+            n2 == 0u ? 0.0f : as_type<float>((b13 + n2) << 23),
+            n3 == 0u ? 0.0f : as_type<float>((b13 + n3) << 23)
+        );
+        return fma(g, sc, acc);
+    }
+    return float4(
+        acc.x + (n0 == 0u ? 0.0f : sp_mul_e8m0_s14(g.x, base + n0 - 1u)),
+        acc.y + (n1 == 0u ? 0.0f : sp_mul_e8m0_s14(g.y, base + n1 - 1u)),
+        acc.z + (n2 == 0u ? 0.0f : sp_mul_e8m0_s14(g.z, base + n2 - 1u)),
+        acc.w + (n3 == 0u ? 0.0f : sp_mul_e8m0_s14(g.w, base + n3 - 1u))
+    );
+}
+
+inline float4 sp_fma_e8m0_s14_f4_s4_fast(float4 g, uint pk16, uint sb, float4 acc) {
+    // 0-branch fast path guaranteed exact whenever max(s_base) < 226 (0 zeros & max_e <= 240; 29/29 95B layers!).
+    const uint b14 = sb + 14u;
+    const float4 sc = float4(
+        as_type<float>((b14 + (pk16 & 0xFu)) << 23),
+        as_type<float>((b14 + ((pk16 >> 4) & 0xFu)) << 23),
+        as_type<float>((b14 + ((pk16 >> 8) & 0xFu)) << 23),
+        as_type<float>((b14 + ((pk16 >> 12) & 0xFu)) << 23)
+    );
+    return fma(g, sc, acc);
+}
+
+inline float4 sp_fma_e8m0_s14_f4_s2_fast(float4 g, uint pk8, uint sb, float4 acc) {
+    // W21-W2-S2: 0-branch 2-bit lossless scales_col (max_span<=3, 0 zeros, max_e<=240; 9/29 95B layers!).
+    const uint b14 = sb + 14u;
+    const float4 sc = float4(
+        as_type<float>((b14 + (pk8 & 3u)) << 23),
+        as_type<float>((b14 + ((pk8 >> 2) & 3u)) << 23),
+        as_type<float>((b14 + ((pk8 >> 4) & 3u)) << 23),
+        as_type<float>((b14 + ((pk8 >> 6) & 3u)) << 23)
+    );
+    return fma(g, sc, acc);
+}
+
+inline float4 sp_fma_e8m0_f4_s2(float4 g, uint pk8, uint sb, float4 acc) {
+    const uint base = sb & 0xFFu;
+    return fma(
+        g,
+        float4(
+            sp_e8m0_f(base + (pk8 & 3u)),
+            sp_e8m0_f(base + ((pk8 >> 2) & 3u)),
+            sp_e8m0_f(base + ((pk8 >> 4) & 3u)),
+            sp_e8m0_f(base + ((pk8 >> 6) & 3u))
+        ),
+        acc
+    );
+}
+
+inline float4 sp_fma_e8m0_f4_s4(float4 g, uint pk16, uint sb, float4 acc) {
+    const uint base = sb & 0xFFu;
+    const bool hz = (sb & 0x8000u) != 0u;
+    const uint n0 = pk16 & 0xFu;
+    const uint n1 = (pk16 >> 4) & 0xFu;
+    const uint n2 = (pk16 >> 8) & 0xFu;
+    const uint n3 = (pk16 >> 12) & 0xFu;
+    const uint e0 = hz ? (n0 == 0u ? 0u : base + n0 - 1u) : (base + n0);
+    const uint e1 = hz ? (n1 == 0u ? 0u : base + n1 - 1u) : (base + n1);
+    const uint e2 = hz ? (n2 == 0u ? 0u : base + n2 - 1u) : (base + n2);
+    const uint e3 = hz ? (n3 == 0u ? 0u : base + n3 - 1u) : (base + n3);
+    return fma(g, float4(sp_e8m0_f(e0), sp_e8m0_f(e1), sp_e8m0_f(e2), sp_e8m0_f(e3)), acc);
+}
+
 inline void sp_fma8_lut(uint pk, float hk, thread float4& g_lo, thread float4& g_hi) {
     g_lo.x = fma(hk, SP_E2M1_F[pk & 0xFu], g_lo.x);
     g_lo.y = fma(hk, SP_E2M1_F[(pk >> 4) & 0xFu], g_lo.y);
@@ -6085,11 +7384,12 @@ inline void sp_fma4_zlsu_fast(uint p16, float hk, thread float2& g02, thread flo
 """
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def _get_mxfp4_w1_u8mask_grp_w18_kernel(
     n_sg: int = 4,
     group_max: int = 2,
     par2: bool = False,
+    s2_scales: bool = False,
 ) -> Any:
     """W18-W1-DEDUP: Ultra-lean `w1_u8mask`-ONLY shared-expert grouped kernel (`0.00e+00`!).
 
@@ -6141,12 +7441,16 @@ def _get_mxfp4_w1_u8mask_grp_w18_kernel(
             writes = "\n                ".join(
                 _emit_slot_row(f"sl{i}", row_e, f"s{i}", bit_e, f"mb{i}") for i in range(c_val)
             )
+            sc_ld = (
+                f"const float sc = w1_s2_12x12_sc({s_p}, g);"
+                if s2_scales
+                else f"const uint su = uint({s_p}[g]);\n                const float sc = (su == 0u) ? 0.0f : as_type<float>((su + 14u) << 23);"
+            )
             return f"""
             float {accs};
             for (uint g = sub_lane; g < K32; g += 8u) {{
                 const uint4 pk = {w_p}[g];
-                const uint su = uint({s_p}[g]);
-                const float sc = (su == 0u) ? 0.0f : as_type<float>((su + 14u) << 23);
+                {sc_ld}
                 const uint g4 = g << 2;
                 float {ds};
                 {chr(10).join("                " + d for d in dots)}
@@ -6161,19 +7465,27 @@ def _get_mxfp4_w1_u8mask_grp_w18_kernel(
             f"uint sm{i} = simd_or(mb{i}); if (lane == 0u && sg_global < N8) nz_mask_u8[(size_t)sl{i} * N8 + sg_global] = uint8_t(sm{i});"
             for i in range(c_val)
         )
+        r0_s = "s2_0" if s2_scales else "s_r0"
+        r1_s_decl = "" if s2_scales else "const device uint8_t* s_r1 = s_r0 + r1_off;"
+        r1_s = "s2_1" if s2_scales else "s_r1"
         return f"""
         {chr(10).join("        " + d for d in decls)}
         const float cs = clamp_scale[0];
         const float inv_cs = 1.0f / cs;
         uint {mb_decl};
-        {{ {_row_pass("w_r0", "s_r0", "row0", "sg_row0")} }}
+        {{ {_row_pass("w_r0", r0_s, "row0", "sg_row0")} }}
         if (row0 + 1u < N) {{
             const device uint4* w_r1 = w_r0 + r1_off;
-            const device uint8_t* s_r1 = s_r0 + r1_off;
-            {_row_pass("w_r1", "s_r1", "(row0 + 1u)", "(sg_row0 + 1u)")}
+            {r1_s_decl}
+            {_row_pass("w_r1", r1_s, "(row0 + 1u)", "(sg_row0 + 1u)")}
         }}
         {m_stores}"""
 
+    sc_pair_ld = (
+        "const float sc0 = w1_s2_12x12_sc(s2_0, g); const float sc1 = w1_s2_12x12_sc(s2_1, g);"
+        if s2_scales
+        else "const uint su0 = uint(s_r0[g]); const uint su1 = uint(s_r0[r1_off + g]);\n            const float sc0 = (su0 == 0u) ? 0.0f : as_type<float>((su0 + 14u) << 23);\n            const float sc1 = (su1 == 0u) ? 0.0f : as_type<float>((su1 + 14u) << 23);"
+    )
     if par2:
         cnt2_block = f"""
         const uint sl0 = gm.z & 0xFFFFu;
@@ -6182,10 +7494,9 @@ def _get_mxfp4_w1_u8mask_grp_w18_kernel(
         const device halfx8* hp1 = ((const device halfx8*)x) + ((size_t)(sl1 / TOPK) * K8);
         float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
         for (uint g = sub_lane; g < K32; g += 8u) {{
-            const uint4 pk0 = w_r0[g]; const uint su0 = uint(s_r0[g]);
-            const uint4 pk1 = w_r0[r1_off + g]; const uint su1 = uint(s_r0[r1_off + g]);
-            const float sc0 = (su0 == 0u) ? 0.0f : as_type<float>((su0 + 14u) << 23);
-            const float sc1 = (su1 == 0u) ? 0.0f : as_type<float>((su1 + 14u) << 23);
+            const uint4 pk0 = w_r0[g];
+            const uint4 pk1 = w_r0[r1_off + g];
+            {sc_pair_ld}
             const uint g4 = g << 2;
             float d00 = 0.0f, d01 = 0.0f, d10 = 0.0f, d11 = 0.0f;
             {{ halfx8 x0 = hp0[g4]; halfx8 x1 = hp1[g4];
@@ -6232,6 +7543,13 @@ def _get_mxfp4_w1_u8mask_grp_w18_kernel(
     else:
         branch_tail = f"else if (cnt == 2u) {{ {cnt2_block} }} else if (cnt == 3u) {{ {_seq_cnt_block(3)} }} else {{ {_seq_cnt_block(4)} }}"
 
+    s_grp_decl = (
+        "const device uint2* s2_ptr = (const device uint2*)scales;\n"
+        "    const uint2 s2_0 = s2_ptr[r_idx];\n"
+        "    const uint2 s2_1 = s2_ptr[r_idx + ((row0 + 1u < N) ? 1u : 0u)];"
+        if s2_scales
+        else "const device uint8_t* s_r0 = scales + r_idx * K32;"
+    )
     src = f"""
     constexpr uint N_SG = {n_sg}u;
     constexpr uint K32 = K >> 5;
@@ -6251,7 +7569,7 @@ def _get_mxfp4_w1_u8mask_grp_w18_kernel(
     const uint TOPK = meta[0];
     const size_t r_idx = (size_t)eid * N + row0;
     const device uint4* w_r0 = ((const device uint4*)w) + r_idx * K32;
-    const device uint8_t* s_r0 = scales + r_idx * K32;
+    {s_grp_decl}
     const size_t r1_off = (row0 + 1u < N) ? (size_t)K32 : 0u;
     const uint cnt = gm.y;
 
@@ -6260,10 +7578,9 @@ def _get_mxfp4_w1_u8mask_grp_w18_kernel(
         const device halfx8* hp = ((const device halfx8*)x) + ((size_t)(sl0 / TOPK) * K8);
         float acc0 = 0.0f, acc1 = 0.0f;
         for (uint g = sub_lane; g < K32; g += 8u) {{
-            const uint4 pk0 = w_r0[g]; const uint su0 = uint(s_r0[g]);
-            const uint4 pk1 = w_r0[r1_off + g]; const uint su1 = uint(s_r0[r1_off + g]);
-            const float sc0 = (su0 == 0u) ? 0.0f : as_type<float>((su0 + 14u) << 23);
-            const float sc1 = (su1 == 0u) ? 0.0f : as_type<float>((su1 + 14u) << 23);
+            const uint4 pk0 = w_r0[g];
+            const uint4 pk1 = w_r0[r1_off + g];
+            {sc_pair_ld}
             const uint g4 = g << 2;
             float d0, d1;
             {{ halfx8 a = hp[g4];      d0  = fp4_dot8_zlsu_raw_fma_h4(pk0.x, a.lo, a.hi); d1  = fp4_dot8_zlsu_raw_fma_h4(pk1.x, a.lo, a.hi); }}
@@ -6289,7 +7606,7 @@ def _get_mxfp4_w1_u8mask_grp_w18_kernel(
     }} {branch_tail}
     """
     return mx.fast.metal_kernel(
-        name=f"m1max_w18_w1_u8mask_g{group_max}_p2{int(par2)}_s{n_sg}",
+        name=f"m1max_w18_w1_u8mask_g{group_max}_p2{int(par2)}_s{n_sg}_s2{int(s2_scales)}",
         input_names=["x", "w", "scales", "grp_meta", "clamp_scale", "meta"],
         output_names=["out_h", "nz_mask_u8"],
         source=src,
@@ -6335,38 +7652,50 @@ def max_w2_sparse_k_split() -> int:
     return cap
 
 
-@lru_cache(maxsize=96)
+@lru_cache(maxsize=256)
 def _get_mxfp4_w2_col_sparse_w17_kernel(
     cols_per_thread: int = 8,
     k_split: int = 8,
     use_perm: bool = True,
     mode: str = "pfsc_u2",
+    two_pass_red: bool = False,
+    s4_scales: bool = False,
+    s4_fast: bool = False,
+    s2_scales: bool = False,
 ) -> Any:
-    """W17/W18-SPARSE-MOE-W2 activation-sparse column-major `w2_col` decode kernel (`0.00e+00`!).
+    """W17/W18/W20-SPARSE-MOE-W2 activation-sparse column-major `w2_col` decode kernel (`0.00e+00`!).
 
     Reads ONLY active neurons `k` (`h[k] > 0`, ~10.5% on live 95B NemoChonk = `6.4x` less DRAM!)
     via 100% uniform `ctz(mask_slot[g])` jumps:
-    - W18 upgrades:
-      * 15-op `half2` packed bit-shift `sp_fma{8,4}_zlsu_fast` + 1-branch `sp_fma_e8m0_s14_f4_fast`
-        (automatically accelerates `zlsu_u2` as well as new W18 modes, `0.00e+00` bit-exact!).
-      * `zlsu_u4`: 4-way peeled `while (m)` (`pk0..pk3` in parallel DRAM burst per group!).
-      * `zlsu_xg`: cross-group pipelined `sc_nxt + pk0_nxt` prefetch (even 1-bit groups never stall!).
-      * High-occupancy `k_split in (1, 2, 4, 8, 16, 32)` (capped to `<= 16` on Apple7/8 `g13`/`g14`
-        due to `maxTotalThreadsPerThreadgroup=896`, #343) with 2-pass `red` halving TG SRAM for
-        `c8k16` (`16 -> 8 KiB`) and `c8k32` (`32 -> 16 KiB`), plus `c4k8` (`4 KiB = 8 TGs/core`,
-        `grid.x=6` = `2x` TGs) & `c4k8_pf2`!
+    - W20 upgrades (`#352/#355`):
+      * Wave-aligned `k_split in (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 32)` (capped to
+        `<= max_w2_sparse_k_split()`) eliminates the 32-core M1 Max `64-TG` wave cliff at `M=3`
+        (`c8k6_zl2` / `c8k6_2p_zl2`: `90 <= 96` TGs = 1 full wave!) and `M=4` (`c8k4_zl2`: `120 <= 128`!).
+      * Optional `two_pass_red=True` (auto-enabled for `k_split >= 10`) halves TG SRAM
+        (`c8k6_2p = 3 KiB`, `c8k8_2p = 4 KiB`, `c8k12 = 6 KiB`, `c8k16 = 8 KiB`).
+      * Single 64-bit `uint2` coalesced `s_exp` load for uncompressed `uint8` scales.
+      * Optional strictly-lossless `s4_scales=True` (`0.00e+00` bijection, `2.00x` smaller
+        `scales_col`, `-18.3%` sparse `w2` DRAM, `-1` register/thread!).
     """
     assert cols_per_thread in (4, 8)
-    assert k_split in (1, 2, 4, 8, 16, 32)
+    assert k_split in (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 32)
     assert k_split <= max_w2_sparse_k_split(), (
         f"k_split={k_split} exceeds safe GPU cap {max_w2_sparse_k_split()} "
         "(Apple7/8 maxTotalThreadsPerThreadgroup=896)"
     )
     assert mode in ("pfsc_u2", "zlsu_u2", "zlsu_u4", "zlsu_xg")
-    inputs = ["h", "nz_mask_u8", "w_col", "s_col", "inds"]
+    inputs = ["h", "nz_mask_u8", "w_col", "s_col"]
+    if s4_scales or s2_scales:
+        inputs.append("s_base")
+    inputs.append("inds")
     if use_perm:
         inputs.append("perm")
     slot_expr = "uint(perm[threadgroup_position_in_grid.y])" if use_perm else "threadgroup_position_in_grid.y"
+    eff_2p = bool(two_pass_red or k_split >= 10)
+    eff_s2 = bool(s2_scales)
+    eff_s4 = bool(s4_scales and not eff_s2)
+    eff_s4_fast = bool(eff_s4 and s4_fast)
+    s4_fma_fn = "sp_fma_e8m0_s14_f4_s4_fast" if eff_s4_fast else "sp_fma_e8m0_s14_f4_s4"
 
     if cols_per_thread == 8:
         if k_split == 1:
@@ -6377,8 +7706,8 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                 y4[1] = vec<bfloat, 4>(acc_hi);
             }
             """
-        elif k_split >= 16:
-            # 2-pass reduction halves TG SRAM (`c8k16`: 16 -> 8 KiB; `c8k32`: 32 -> 16 KiB!)
+        elif eff_2p:
+            # 2-pass reduction halves TG SRAM (`c8k6_2p`: 3 KiB; `c8k8_2p`: 4 KiB; `c8k12`: 6 KiB; `c8k16`: 8 KiB!)
             epilogue = f"""
             threadgroup float4 red[{k_split}u * 32u];
             red[sg * 32u + lane] = acc_lo;
@@ -6421,13 +7750,79 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
             }}
             """
 
+        if eff_s2:
+            s_decl_c8 = (
+                "const device ushort* s2_exp = ((const device ushort*)s_col) + (size_t)eid * K32 * N8;\n"
+                "        const device ushort* sb_exp = s_base + (size_t)eid * K32;"
+            )
+            sc_ld_c8 = "const uint spk = uint(s2_exp[(size_t)g * N8 + n_u32]); const uint sb = uint(sb_exp[g]);"
+            sc_fma_pf_c8 = (
+                "acc_lo = sp_fma_e8m0_f4_s2(g_lo, spk, sb, acc_lo);\n"
+                "                acc_hi = sp_fma_e8m0_f4_s2(g_hi, spk >> 8, sb, acc_hi);"
+            )
+            sc_fma_zl_c8 = (
+                "acc_lo = sp_fma_e8m0_s14_f4_s2_fast(float4(g04.x, g15.x, g26.x, g37.x), spk, sb, acc_lo);\n"
+                "                acc_hi = sp_fma_e8m0_s14_f4_s2_fast(float4(g04.y, g15.y, g26.y, g37.y), spk >> 8, sb, acc_hi);"
+            )
+            xg_init_c8 = "uint spk_c = uint(s2_exp[(size_t)g_cur * N8 + n_u32]); uint sb_c = uint(sb_exp[g_cur]);"
+            xg_ndecl_c8 = "uint spk_n = 0u, sb_n = 0u;"
+            xg_nld_c8 = "spk_n = uint(s2_exp[(size_t)g_nxt * N8 + n_u32]); sb_n = uint(sb_exp[g_nxt]);"
+            xg_fma_c8 = (
+                "acc_lo = sp_fma_e8m0_s14_f4_s2_fast(float4(g04.x, g15.x, g26.x, g37.x), spk_c, sb_c, acc_lo);\n"
+                "                    acc_hi = sp_fma_e8m0_s14_f4_s2_fast(float4(g04.y, g15.y, g26.y, g37.y), spk_c >> 8, sb_c, acc_hi);"
+            )
+            xg_adv_c8 = "spk_c = spk_n; sb_c = sb_n;"
+        elif eff_s4:
+            s_decl_c8 = (
+                "const device uint* s4_exp = s_col + (size_t)eid * K32 * N8;\n"
+                "        const device ushort* sb_exp = s_base + (size_t)eid * K32;"
+            )
+            sc_ld_c8 = "const uint spk = s4_exp[(size_t)g * N8 + n_u32]; const uint sb = uint(sb_exp[g]);"
+            sc_fma_pf_c8 = (
+                "acc_lo = sp_fma_e8m0_f4_s4(g_lo, spk, sb, acc_lo);\n"
+                "                acc_hi = sp_fma_e8m0_f4_s4(g_hi, spk >> 16, sb, acc_hi);"
+            )
+            sc_fma_zl_c8 = (
+                f"acc_lo = {s4_fma_fn}(float4(g04.x, g15.x, g26.x, g37.x), spk, sb, acc_lo);\n"
+                f"                acc_hi = {s4_fma_fn}(float4(g04.y, g15.y, g26.y, g37.y), spk >> 16, sb, acc_hi);"
+            )
+            xg_init_c8 = "uint spk_c = s4_exp[(size_t)g_cur * N8 + n_u32]; uint sb_c = uint(sb_exp[g_cur]);"
+            xg_ndecl_c8 = "uint spk_n = 0u, sb_n = 0u;"
+            xg_nld_c8 = "spk_n = s4_exp[(size_t)g_nxt * N8 + n_u32]; sb_n = uint(sb_exp[g_nxt]);"
+            xg_fma_c8 = (
+                f"acc_lo = {s4_fma_fn}(float4(g04.x, g15.x, g26.x, g37.x), spk_c, sb_c, acc_lo);\n"
+                f"                    acc_hi = {s4_fma_fn}(float4(g04.y, g15.y, g26.y, g37.y), spk_c >> 16, sb_c, acc_hi);"
+            )
+            xg_adv_c8 = "spk_c = spk_n; sb_c = sb_n;"
+        else:
+            s_decl_c8 = "const device uint2* s_exp2 = ((const device uint2*)s_col) + (size_t)eid * K32 * N8;"
+            sc_ld_c8 = (
+                "const uint2 sv = s_exp2[(size_t)g * N8 + n_u32]; "
+                "const uchar4 sl = as_type<uchar4>(sv.x), sh = as_type<uchar4>(sv.y);"
+            )
+            sc_fma_pf_c8 = (
+                "acc_lo = sp_fma_e8m0_f4(g_lo, sl, acc_lo);\n"
+                "                acc_hi = sp_fma_e8m0_f4(g_hi, sh, acc_hi);"
+            )
+            sc_fma_zl_c8 = (
+                "acc_lo = sp_fma_e8m0_s14_f4_fast(float4(g04.x, g15.x, g26.x, g37.x), sl, acc_lo);\n"
+                "                acc_hi = sp_fma_e8m0_s14_f4_fast(float4(g04.y, g15.y, g26.y, g37.y), sh, acc_hi);"
+            )
+            xg_init_c8 = "uint2 sv_c = s_exp2[(size_t)g_cur * N8 + n_u32];"
+            xg_ndecl_c8 = "uint2 sv_n = uint2(0u);"
+            xg_nld_c8 = "sv_n = s_exp2[(size_t)g_nxt * N8 + n_u32];"
+            xg_fma_c8 = (
+                "acc_lo = sp_fma_e8m0_s14_f4_fast(float4(g04.x, g15.x, g26.x, g37.x), as_type<uchar4>(sv_c.x), acc_lo);\n"
+                "                    acc_hi = sp_fma_e8m0_s14_f4_fast(float4(g04.y, g15.y, g26.y, g37.y), as_type<uchar4>(sv_c.y), acc_hi);"
+            )
+            xg_adv_c8 = "sv_c = sv_n;"
+
         if mode == "pfsc_u2":
             loop_c8 = f"""
             for (uint g = sg; g < K32; g += {k_split}u) {{
                 uint m = mask_slot[g];
                 if (m == 0u) continue;
-                const device uchar4* sc4 = ((const device uchar4*)(s_exp + (size_t)g * N)) + (n_u32 << 1);
-                const uchar4 sl = sc4[0], sh = sc4[1];
+                {sc_ld_c8}
                 float4 g_lo = float4(0.0f), g_hi = float4(0.0f);
                 while (m) {{
                     const uint b0 = ctz(m); m &= (m - 1u);
@@ -6445,16 +7840,14 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                         sp_fma8_lut(pk0, hk0, g_lo, g_hi);
                     }}
                 }}
-                acc_lo = sp_fma_e8m0_f4(g_lo, sl, acc_lo);
-                acc_hi = sp_fma_e8m0_f4(g_hi, sh, acc_hi);
+                {sc_fma_pf_c8}
             }}"""
         elif mode == "zlsu_u2":
             loop_c8 = f"""
             for (uint g = sg; g < K32; g += {k_split}u) {{
                 uint m = mask_slot[g];
                 if (m == 0u) continue;
-                const device uchar4* sc4 = ((const device uchar4*)(s_exp + (size_t)g * N)) + (n_u32 << 1);
-                const uchar4 sl = sc4[0], sh = sc4[1];
+                {sc_ld_c8}
                 float2 g04 = float2(0.0f), g15 = float2(0.0f), g26 = float2(0.0f), g37 = float2(0.0f);
                 while (m) {{
                     const uint b0 = ctz(m); m &= (m - 1u);
@@ -6472,16 +7865,14 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                         sp_fma8_zlsu_fast(pk0, hk0, g04, g15, g26, g37);
                     }}
                 }}
-                acc_lo = sp_fma_e8m0_s14_f4_fast(float4(g04.x, g15.x, g26.x, g37.x), sl, acc_lo);
-                acc_hi = sp_fma_e8m0_s14_f4_fast(float4(g04.y, g15.y, g26.y, g37.y), sh, acc_hi);
+                {sc_fma_zl_c8}
             }}"""
         elif mode == "zlsu_u4":
             loop_c8 = f"""
             for (uint g = sg; g < K32; g += {k_split}u) {{
                 uint m = mask_slot[g];
                 if (m == 0u) continue;
-                const device uchar4* sc4 = ((const device uchar4*)(s_exp + (size_t)g * N)) + (n_u32 << 1);
-                const uchar4 sl = sc4[0], sh = sc4[1];
+                {sc_ld_c8}
                 float2 g04 = float2(0.0f), g15 = float2(0.0f), g26 = float2(0.0f), g37 = float2(0.0f);
                 while (m) {{
                     const uint b0 = ctz(m); m &= (m - 1u);
@@ -6520,8 +7911,7 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                         sp_fma8_zlsu_fast(pk0, hk0, g04, g15, g26, g37);
                     }}
                 }}
-                acc_lo = sp_fma_e8m0_s14_f4_fast(float4(g04.x, g15.x, g26.x, g37.x), sl, acc_lo);
-                acc_hi = sp_fma_e8m0_s14_f4_fast(float4(g04.y, g15.y, g26.y, g37.y), sh, acc_hi);
+                {sc_fma_zl_c8}
             }}"""
         else:
             # zlsu_xg: cross-group pipelined sc_nxt + pk0_nxt prefetch with 4-way peeled inner loop
@@ -6534,8 +7924,7 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                 g_scan += {k_split}u;
             }}
             if (m_cur != 0u) {{
-                const device uchar4* sc4_0 = ((const device uchar4*)(s_exp + (size_t)g_cur * N)) + (n_u32 << 1);
-                uchar4 sl_c = sc4_0[0], sh_c = sc4_0[1];
+                {xg_init_c8}
                 uint b0_c = ctz(m_cur); m_cur &= (m_cur - 1u);
                 uint k0_c = (g_cur << 5) + b0_c;
                 uint pk0_c = w_exp[(size_t)k0_c * N8 + n_u32];
@@ -6549,12 +7938,11 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                         if (mv != 0u) {{ has_nxt = true; g_nxt = g_scan; m_nxt = mv; g_scan += {k_split}u; break; }}
                         g_scan += {k_split}u;
                     }}
-                    uchar4 sl_n = uchar4(0), sh_n = uchar4(0);
+                    {xg_ndecl_c8}
                     uint pk0_n = 0u;
                     float hk0_n = 0.0f;
                     if (has_nxt) {{
-                        const device uchar4* sc4_n = ((const device uchar4*)(s_exp + (size_t)g_nxt * N)) + (n_u32 << 1);
-                        sl_n = sc4_n[0]; sh_n = sc4_n[1];
+                        {xg_nld_c8}
                         uint b0_n = ctz(m_nxt); m_nxt &= (m_nxt - 1u);
                         uint k0_n = (g_nxt << 5) + b0_n;
                         pk0_n = w_exp[(size_t)k0_n * N8 + n_u32];
@@ -6629,10 +8017,9 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                             sp_fma8_zlsu_fast(pk0, hk0, g04, g15, g26, g37);
                         }}
                     }}
-                    acc_lo = sp_fma_e8m0_s14_f4_fast(float4(g04.x, g15.x, g26.x, g37.x), sl_c, acc_lo);
-                    acc_hi = sp_fma_e8m0_s14_f4_fast(float4(g04.y, g15.y, g26.y, g37.y), sh_c, acc_hi);
+                    {xg_fma_c8}
                     if (!has_nxt) break;
-                    g_cur = g_nxt; m_cur = m_nxt; sl_c = sl_n; sh_c = sh_n; pk0_c = pk0_n; hk0_c = hk0_n;
+                    g_cur = g_nxt; m_cur = m_nxt; {xg_adv_c8} pk0_c = pk0_n; hk0_c = hk0_n;
                 }}
             }}"""
 
@@ -6648,7 +8035,7 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
         const device half* h_slot = h + (size_t)slot * K;
         const device uint* mask_slot = ((const device uint*)nz_mask_u8) + (size_t)slot * K32;
         const device uint* w_exp = w_col + (size_t)eid * K * N8;
-        const device uint8_t* s_exp = s_col + (size_t)eid * K32 * N;
+        {s_decl_c8}
 
         float4 acc_lo = float4(0.0f);
         float4 acc_hi = float4(0.0f);
@@ -6676,12 +8063,49 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                 ((device vec<bfloat, 4>*)(out + (size_t)slot * N))[n_u16] = vec<bfloat, 4>(s4);
             }}
             """
+        if eff_s2:
+            s_decl_c4 = (
+                "const device uint8_t* s2_exp8 = ((const device uint8_t*)s_col) + (size_t)eid * K32 * N4;\n"
+                "        const device ushort* sb_exp = s_base + (size_t)eid * K32;"
+            )
+            sc_ld_c4 = "const uint spk = uint(s2_exp8[(size_t)g * N4 + n_u16]); const uint sb = uint(sb_exp[g]);"
+            sc_fma_pf_c4 = "acc = sp_fma_e8m0_f4_s2(g4, spk, sb, acc);"
+            sc_fma_zl_c4 = "acc = sp_fma_e8m0_s14_f4_s2_fast(float4(g02.x, g13.x, g02.y, g13.y), spk, sb, acc);"
+            xg_init_c4 = "uint spk_c = uint(s2_exp8[(size_t)g_cur * N4 + n_u16]); uint sb_c = uint(sb_exp[g_cur]);"
+            xg_ndecl_c4 = "uint spk_n = 0u, sb_n = 0u;"
+            xg_nld_c4 = "spk_n = uint(s2_exp8[(size_t)g_nxt * N4 + n_u16]); sb_n = uint(sb_exp[g_nxt]);"
+            xg_fma_c4 = "acc = sp_fma_e8m0_s14_f4_s2_fast(float4(g02.x, g13.x, g02.y, g13.y), spk_c, sb_c, acc);"
+            xg_adv_c4 = "spk_c = spk_n; sb_c = sb_n;"
+        elif eff_s4:
+            s_decl_c4 = (
+                "const device ushort* s4_exp16 = ((const device ushort*)s_col) + (size_t)eid * K32 * N4;\n"
+                "        const device ushort* sb_exp = s_base + (size_t)eid * K32;"
+            )
+            sc_ld_c4 = "const uint spk = uint(s4_exp16[(size_t)g * N4 + n_u16]); const uint sb = uint(sb_exp[g]);"
+            sc_fma_pf_c4 = "acc = sp_fma_e8m0_f4_s4(g4, spk, sb, acc);"
+            sc_fma_zl_c4 = f"acc = {s4_fma_fn}(float4(g02.x, g13.x, g02.y, g13.y), spk, sb, acc);"
+            xg_init_c4 = "uint spk_c = uint(s4_exp16[(size_t)g_cur * N4 + n_u16]); uint sb_c = uint(sb_exp[g_cur]);"
+            xg_ndecl_c4 = "uint spk_n = 0u, sb_n = 0u;"
+            xg_nld_c4 = "spk_n = uint(s4_exp16[(size_t)g_nxt * N4 + n_u16]); sb_n = uint(sb_exp[g_nxt]);"
+            xg_fma_c4 = f"acc = {s4_fma_fn}(float4(g02.x, g13.x, g02.y, g13.y), spk_c, sb_c, acc);"
+            xg_adv_c4 = "spk_c = spk_n; sb_c = sb_n;"
+        else:
+            s_decl_c4 = "const device uint8_t* s_exp = s_col + (size_t)eid * K32 * N;"
+            sc_ld_c4 = "const uchar4 sc = ((const device uchar4*)(s_exp + (size_t)g * N))[n_u16];"
+            sc_fma_pf_c4 = "acc = sp_fma_e8m0_f4(g4, sc, acc);"
+            sc_fma_zl_c4 = "acc = sp_fma_e8m0_s14_f4_fast(float4(g02.x, g13.x, g02.y, g13.y), sc, acc);"
+            xg_init_c4 = "uchar4 sc_c = ((const device uchar4*)(s_exp + (size_t)g_cur * N))[n_u16];"
+            xg_ndecl_c4 = "uchar4 sc_n = uchar4(0);"
+            xg_nld_c4 = "sc_n = ((const device uchar4*)(s_exp + (size_t)g_nxt * N))[n_u16];"
+            xg_fma_c4 = "acc = sp_fma_e8m0_s14_f4_fast(float4(g02.x, g13.x, g02.y, g13.y), sc_c, acc);"
+            xg_adv_c4 = "sc_c = sc_n;"
+
         if mode == "pfsc_u2":
             loop_c4 = f"""
             for (uint g = sg; g < K32; g += {k_split}u) {{
                 uint m = mask_slot[g];
                 if (m == 0u) continue;
-                const uchar4 sc = ((const device uchar4*)(s_exp + (size_t)g * N))[n_u16];
+                {sc_ld_c4}
                 float4 g4 = float4(0.0f);
                 while (m) {{
                     const uint b0 = ctz(m); m &= (m - 1u);
@@ -6699,14 +8123,14 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                         sp_fma4_lut(pk0, hk0, g4);
                     }}
                 }}
-                acc = sp_fma_e8m0_f4(g4, sc, acc);
+                {sc_fma_pf_c4}
             }}"""
         elif mode == "zlsu_u2":
             loop_c4 = f"""
             for (uint g = sg; g < K32; g += {k_split}u) {{
                 uint m = mask_slot[g];
                 if (m == 0u) continue;
-                const uchar4 sc = ((const device uchar4*)(s_exp + (size_t)g * N))[n_u16];
+                {sc_ld_c4}
                 float2 g02 = float2(0.0f), g13 = float2(0.0f);
                 while (m) {{
                     const uint b0 = ctz(m); m &= (m - 1u);
@@ -6724,14 +8148,14 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                         sp_fma4_zlsu_fast(pk0, hk0, g02, g13);
                     }}
                 }}
-                acc = sp_fma_e8m0_s14_f4_fast(float4(g02.x, g13.x, g02.y, g13.y), sc, acc);
+                {sc_fma_zl_c4}
             }}"""
         elif mode == "zlsu_u4":
             loop_c4 = f"""
             for (uint g = sg; g < K32; g += {k_split}u) {{
                 uint m = mask_slot[g];
                 if (m == 0u) continue;
-                const uchar4 sc = ((const device uchar4*)(s_exp + (size_t)g * N))[n_u16];
+                {sc_ld_c4}
                 float2 g02 = float2(0.0f), g13 = float2(0.0f);
                 while (m) {{
                     const uint b0 = ctz(m); m &= (m - 1u);
@@ -6770,7 +8194,7 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                         sp_fma4_zlsu_fast(pk0, hk0, g02, g13);
                     }}
                 }}
-                acc = sp_fma_e8m0_s14_f4_fast(float4(g02.x, g13.x, g02.y, g13.y), sc, acc);
+                {sc_fma_zl_c4}
             }}"""
         else:
             loop_c4 = f"""
@@ -6782,7 +8206,7 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                 g_scan += {k_split}u;
             }}
             if (m_cur != 0u) {{
-                uchar4 sc_c = ((const device uchar4*)(s_exp + (size_t)g_cur * N))[n_u16];
+                {xg_init_c4}
                 uint b0_c = ctz(m_cur); m_cur &= (m_cur - 1u);
                 uint k0_c = (g_cur << 5) + b0_c;
                 uint pk0_c = uint(w_exp16[(size_t)k0_c * N4 + n_u16]);
@@ -6796,11 +8220,11 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                         if (mv != 0u) {{ has_nxt = true; g_nxt = g_scan; m_nxt = mv; g_scan += {k_split}u; break; }}
                         g_scan += {k_split}u;
                     }}
-                    uchar4 sc_n = uchar4(0);
+                    {xg_ndecl_c4}
                     uint pk0_n = 0u;
                     float hk0_n = 0.0f;
                     if (has_nxt) {{
-                        sc_n = ((const device uchar4*)(s_exp + (size_t)g_nxt * N))[n_u16];
+                        {xg_nld_c4}
                         uint b0_n = ctz(m_nxt); m_nxt &= (m_nxt - 1u);
                         uint k0_n = (g_nxt << 5) + b0_n;
                         pk0_n = uint(w_exp16[(size_t)k0_n * N4 + n_u16]);
@@ -6875,9 +8299,9 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
                             sp_fma4_zlsu_fast(pk0, hk0, g02, g13);
                         }}
                     }}
-                    acc = sp_fma_e8m0_s14_f4_fast(float4(g02.x, g13.x, g02.y, g13.y), sc_c, acc);
+                    {xg_fma_c4}
                     if (!has_nxt) break;
-                    g_cur = g_nxt; m_cur = m_nxt; sc_c = sc_n; pk0_c = pk0_n; hk0_c = hk0_n;
+                    g_cur = g_nxt; m_cur = m_nxt; {xg_adv_c4} pk0_c = pk0_n; hk0_c = hk0_n;
                 }}
             }}"""
         src = f"""
@@ -6892,7 +8316,7 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
         const device half* h_slot = h + (size_t)slot * K;
         const device uint* mask_slot = ((const device uint*)nz_mask_u8) + (size_t)slot * K32;
         const device ushort* w_exp16 = ((const device ushort*)w_col) + (size_t)eid * K * N4;
-        const device uint8_t* s_exp = s_col + (size_t)eid * K32 * N;
+        {s_decl_c4}
 
         float4 acc = float4(0.0f);
         if (n_u16 < N4) {{
@@ -6901,7 +8325,7 @@ def _get_mxfp4_w2_col_sparse_w17_kernel(
         {ep4}
         """
     return mx.fast.metal_kernel(
-        name=f"m1max_w17_sp_w2col_c{cols_per_thread}_ks{k_split}_pm{int(use_perm)}_{mode}",
+        name=f"m1max_w20_sp_w2col_c{cols_per_thread}_ks{k_split}_pm{int(use_perm)}_{mode}_p{int(eff_2p)}_s4{int(eff_s4)}_f{int(eff_s4_fast)}_s2{int(eff_s2)}",
         input_names=inputs,
         output_names=["out"],
         source=src,
@@ -7807,14 +9231,17 @@ def unwrap_mxfp4_switch_mlp(module: Any) -> tuple[Any, Any | None]:
     return module, None
 
 
-def _is_mxfp4_qsl(lin: Any) -> bool:
+def _is_mxfp4_qsl(lin: Any, *, allow_s4: bool = False) -> bool:
     return (
         isinstance(lin, QuantizedSwitchLinear)
         and getattr(lin, "mode", None) == "mxfp4"
         and getattr(lin, "bits", None) == 4
         and getattr(lin, "group_size", None) == 32
         and lin.weight.dtype == mx.uint32
-        and lin.scales.dtype == mx.uint8
+        and (
+            lin.scales.dtype == mx.uint8
+            or (allow_s4 and lin.scales.dtype == mx.uint32)
+        )
         and "bias" not in lin
     )
 
@@ -7851,18 +9278,24 @@ def _get_mxfp4_sw_info(
                 and cache[6] == cs_val
             ):
                 return cache[7]
-    w1_ok = _is_mxfp4_qsl(w1)
+    is_w1_s2 = bool(d.get("_m1max_w1_scales_s2", False)) if d is not None else _is_w1_scales_s2(sw)
+    w1_ok = _is_mxfp4_qsl(w1, allow_s4=is_w1_s2)
     if w1_ok:
         w1_w = w1.weight
         w1_s = w1.scales
         hid_dim = w1_w.shape[1]
         in_dim = w1_w.shape[2] * 8
+        w1_s_ok = (
+            (w1_s.dtype == mx.uint32 and w1_s.shape == (w1_w.shape[0], hid_dim, 2) and (in_dim // 32) <= 24)
+            if is_w1_s2
+            else (w1_s.dtype == mx.uint8 and w1_s.shape == (w1_w.shape[0], hid_dim, in_dim // 32))
+        )
         w1_ok = bool(
             in_dim >= 32
             and hid_dim >= 32
             and (in_dim % 32) == 0
             and (hid_dim % 32) == 0
-            and w1_s.shape == (w1_w.shape[0], hid_dim, in_dim // 32)
+            and w1_s_ok
         )
     else:
         w1_w = getattr(w1, "weight", None)
@@ -7873,13 +9306,30 @@ def _get_mxfp4_sw_info(
     w2_s = getattr(w2, "scales", None)
     is_w2_col = bool(d.get("_m1max_w2_col_major", False)) if d is not None else _is_w2_col_major(sw)
     if is_w2_col:
+        s2_base = d.get("_m1max_w2_scales_base", None) if d is not None else _get_w2_scales_base(sw)
+        s2_shape_ok = bool(
+            w2_s is not None
+            and (
+                (w2_s.dtype == mx.uint8 and w2_s.shape == (w2_w.shape[0], hid_dim // 32, in_dim))
+                or (
+                    w2_s.dtype == mx.uint32
+                    and (
+                        w2_s.shape == (w2_w.shape[0], hid_dim // 32, in_dim // 8)
+                        or ((in_dim % 16) == 0 and w2_s.shape == (w2_w.shape[0], hid_dim // 32, in_dim // 16))
+                    )
+                    and isinstance(s2_base, mx.array)
+                    and s2_base.dtype == mx.uint16
+                    and s2_base.shape == (w2_w.shape[0], hid_dim // 32)
+                )
+            )
+        )
         w2_ok = bool(
             w1_ok
-            and _is_mxfp4_qsl(w2)
+            and _is_mxfp4_qsl(w2, allow_s4=True)
             and w2_w.shape[0] == w1_w.shape[0]
             and w2_w.shape[1] == hid_dim
             and w2_w.shape[2] == in_dim // 8
-            and w2_s.shape == (w2_w.shape[0], hid_dim // 32, in_dim)
+            and s2_shape_ok
         )
     else:
         w2_ok = bool(
@@ -7961,11 +9411,31 @@ def switch_mlp_chunked_sorted_forward(
     if do_sort:
         x_exp, idx, inv_order = _gather_sort(x_exp, indices)
 
+    w1_s_unpacked: mx.array | None = (
+        unpack_w1_scales_s2(sw.w1.scales, int(x.shape[-1]) // 32)
+        if (_is_w1_scales_s2(sw) and sw.w1.scales.dtype == mx.uint32)
+        else None
+    )
     w2_col_unpacked: tuple[mx.array, mx.array] | None = (
-        unpack_mxfp4_w2_col_to_row(sw.w2.weight, sw.w2.scales)
+        unpack_mxfp4_w2_col_to_row(sw.w2.weight, sw.w2.scales, _get_w2_scales_base(sw))
         if _is_w2_col_major(sw)
         else None
     )
+
+    def _run_w1(x_in: mx.array, idx_in: mx.array, sorted_flag: bool) -> mx.array:
+        if w1_s_unpacked is not None:
+            return mx.gather_qmm(
+                x_in,
+                sw.w1.weight,
+                scales=w1_s_unpacked,
+                rhs_indices=idx_in,
+                transpose=True,
+                group_size=32,
+                bits=4,
+                mode="mxfp4",
+                sorted_indices=sorted_flag,
+            )
+        return sw.w1(x_in, idx_in, sorted_indices=sorted_flag)
 
     def _run_w2(h_in: mx.array, idx_in: mx.array, sorted_flag: bool) -> mx.array:
         if w2_col_unpacked is not None:
@@ -7990,14 +9460,14 @@ def switch_mlp_chunked_sorted_forward(
             end = min(n_routes, start + chunk_lim)
             idx_c = idx[start:end]
             h_c = clamped_relu2_metal(
-                sw.w1(x_exp[start:end], idx_c, sorted_indices=True), sw.clamp_scale
+                _run_w1(x_exp[start:end], idx_c, True), sw.clamp_scale
             )
             y_c = _run_w2(h_c, idx_c, True)
             mx.eval(y_c)
             parts.append(y_c)
         y = mx.concatenate(parts, axis=0)
     else:
-        h = clamped_relu2_metal(sw.w1(x_exp, idx, sorted_indices=do_sort), sw.clamp_scale)
+        h = clamped_relu2_metal(_run_w1(x_exp, idx, do_sort), sw.clamp_scale)
         y = _run_w2(h, idx, do_sort)
 
     if do_sort:
@@ -8341,13 +9811,24 @@ def moe_prefill_sort_fast(indices: mx.array) -> tuple[mx.array, mx.array, mx.arr
 
 
 @lru_cache(maxsize=4)
-def _get_moe_weighted_sum_rms_norm_sorted_kernel() -> Any:
-    """W11-P1 1-dispatch 256-thread/token fused `inv_order` gather + FP32 weighted sum + RMSNorm.
+def _get_moe_weighted_sum_rms_norm_sorted_kernel(out_half: bool = False) -> Any:
+    """W11-P1 / W20-ROU-UP-F16 1-dispatch 256-thread/token fused `inv_order` gather + FP32 weighted sum + RMSNorm.
 
     Keeps `D <= 1024` (`D=768` -> 3 regs/thread!) 100% in registers across all 28 MoE layers
     during prefill, eliminating `28` dispatches & `168 MiB` DRAM traffic per 2K chunk!
+    When `out_half=True` (W20-ROU-UP-F16, `#355`), emits `float16` straight into Q8 `routed_up`.
     """
-    src = """
+    store_s1 = (
+        "out[(size_t)t * D + d] = half(bfloat(vals[idx++] * inv_rms) * norm_w[d]);"
+        if out_half
+        else "out[(size_t)t * D + d] = bfloat(vals[idx++] * inv_rms) * norm_w[d];"
+    )
+    store_s2 = (
+        "out[(size_t)t * D + d] = half(bfloat(v * inv_rms) * norm_w[d]);"
+        if out_half
+        else "out[(size_t)t * D + d] = bfloat(v * inv_rms) * norm_w[d];"
+    )
+    src = f"""
     const uint tid = thread_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -8360,72 +9841,72 @@ def _get_moe_weighted_sum_rms_norm_sorted_kernel() -> Any:
     const size_t s_base = (size_t)t * TOPK;
     threadgroup uint sh_rows[16];
     threadgroup float sh_sc[16];
-    if (tid < TOPK) {
+    if (tid < TOPK) {{
         sh_rows[tid] = inv_order[s_base + tid];
         sh_sc[tid] = scores[s_base + tid];
-    }
+    }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float ss = 0.0f;
-    if (D <= 1024u) {
+    if (D <= 1024u) {{
         float vals[4];
         uint cnt = 0u;
-        for (uint d = tid; d < D; d += 256u) {
+        for (uint d = tid; d < D; d += 256u) {{
             float acc = 0.0f;
-            for (uint k = 0u; k < TOPK; ++k) {
+            for (uint k = 0u; k < TOPK; ++k) {{
                 acc = fma(float(y_sorted[(size_t)sh_rows[k] * D + d]), sh_sc[k], acc);
-            }
+            }}
             float v = float(bfloat(acc));
             vals[cnt++] = v;
             ss = fma(v, v, ss);
-        }
+        }}
         float sg_s = simd_sum(ss);
         threadgroup float sh_ss[8];
         if (lane == 0u) sh_ss[sg] = sg_s;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
+        if (tid == 0u) {{
             float tot = 0.0f;
             for (uint i = 0u; i < 8u; ++i) tot += sh_ss[i];
             sh_ss[0] = metal::precise::rsqrt(tot / float(D) + eps_arr[0]);
-        }
+        }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float inv_rms = sh_ss[0];
         uint idx = 0u;
-        for (uint d = tid; d < D; d += 256u) {
-            out[(size_t)t * D + d] = bfloat(vals[idx++] * inv_rms) * norm_w[d];
-        }
-    } else {
-        for (uint d = tid; d < D; d += 256u) {
+        for (uint d = tid; d < D; d += 256u) {{
+            {store_s1}
+        }}
+    }} else {{
+        for (uint d = tid; d < D; d += 256u) {{
             float acc = 0.0f;
-            for (uint k = 0u; k < TOPK; ++k) {
+            for (uint k = 0u; k < TOPK; ++k) {{
                 acc = fma(float(y_sorted[(size_t)sh_rows[k] * D + d]), sh_sc[k], acc);
-            }
+            }}
             float v = float(bfloat(acc));
             ss = fma(v, v, ss);
-        }
+        }}
         float sg_s = simd_sum(ss);
         threadgroup float sh_ss[8];
         if (lane == 0u) sh_ss[sg] = sg_s;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
+        if (tid == 0u) {{
             float tot = 0.0f;
             for (uint i = 0u; i < 8u; ++i) tot += sh_ss[i];
             sh_ss[0] = metal::precise::rsqrt(tot / float(D) + eps_arr[0]);
-        }
+        }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float inv_rms = sh_ss[0];
-        for (uint d = tid; d < D; d += 256u) {
+        for (uint d = tid; d < D; d += 256u) {{
             float acc = 0.0f;
-            for (uint k = 0u; k < TOPK; ++k) {
+            for (uint k = 0u; k < TOPK; ++k) {{
                 acc = fma(float(y_sorted[(size_t)sh_rows[k] * D + d]), sh_sc[k], acc);
-            }
+            }}
             float v = float(bfloat(acc));
-            out[(size_t)t * D + d] = bfloat(v * inv_rms) * norm_w[d];
-        }
-    }
+            {store_s2}
+        }}
+    }}
     """
     return mx.fast.metal_kernel(
-        name="m1max_moe_wsum_rmsnorm_sorted",
+        name=f"m1max_moe_wsum_rmsnorm_sorted_oh{int(out_half)}",
         input_names=["y_sorted", "inv_order", "scores", "norm_w", "eps_arr"],
         output_names=["out"],
         source=src,
@@ -8438,33 +9919,37 @@ def moe_weighted_sum_rms_norm_sorted(
     scores: mx.array,
     norm_weight: mx.array,
     eps: float = 1e-5,
+    *,
+    out_dtype: mx.Dtype | None = None,
 ) -> mx.array:
-    """W11-P1 1-dispatch fused `inv_order` gather + FP32 weighted sum + RMSNorm (`[*prefix, D]`)."""
+    """W11-P1 / W20-ROU-UP-F16 1-dispatch fused `inv_order` gather + FP32 weighted sum + RMSNorm (`[*prefix, D]`)."""
     orig_prefix = scores.shape[:-1]
     top_k = int(scores.shape[-1])
     n_tok = scores.size // max(1, top_k)
     dim = int(y_sorted.shape[-1])
+    eff_out = mx.bfloat16 if out_dtype is None else out_dtype
     if n_tok == 0 or dim == 0:
-        return mx.zeros((*orig_prefix, dim), dtype=y_sorted.dtype)
+        return mx.zeros((*orig_prefix, dim), dtype=eff_out)
     if (
         mx.default_device() == mx.gpu
         and mx.metal.is_available()
         and y_sorted.dtype == mx.bfloat16
         and norm_weight.dtype == mx.bfloat16
+        and eff_out in (mx.bfloat16, mx.float16)
         and 1 <= top_k <= 16
     ):
-        (out,) = _get_moe_weighted_sum_rms_norm_sorted_kernel()(
+        (out,) = _get_moe_weighted_sum_rms_norm_sorted_kernel(eff_out == mx.float16)(
             inputs=[
                 mx.contiguous(y_sorted.reshape(n_tok * top_k, dim)),
                 mx.contiguous(inv_order.reshape(-1).astype(mx.uint32)),
                 mx.contiguous(scores.reshape(n_tok, top_k).astype(mx.float32)),
                 mx.contiguous(norm_weight.reshape(dim)),
-                mx.array([float(eps)], dtype=mx.float32),
+                _f32_scalar(eps),
             ],
             grid=(256, n_tok, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(*orig_prefix, dim)],
-            output_dtypes=[mx.bfloat16],
+            output_dtypes=[eff_out],
         )
         return out
     y_u = y_sorted.reshape(n_tok * top_k, dim)[inv_order].reshape(n_tok, top_k, dim)
@@ -8472,7 +9957,157 @@ def moe_weighted_sum_rms_norm_sorted(
         y_u.astype(mx.float32) * scores.reshape(n_tok, top_k, 1).astype(mx.float32),
         axis=-2,
     ).astype(y_sorted.dtype)
-    return mx.fast.rms_norm(routed, norm_weight, eps).reshape(*orig_prefix, dim)
+    out = mx.fast.rms_norm(routed, norm_weight, eps).reshape(*orig_prefix, dim)
+    return out if out.dtype == eff_out else out.astype(eff_out)
+
+
+@lru_cache(maxsize=4)
+def _get_moe_weighted_sum_rms_norm_decode_kernel(out_half: bool = False) -> Any:
+    """W20-ROU-UP-F16 (`#355` `W20-3`): 1-dispatch unsorted decode weighted sum + RMSNorm (`bfloat16` or `float16`).
+
+    Fuses `sum_k y_raw[t, k, d] * scores[t, k]` + RMSNorm in registers (`D <= 1024`, `D=768` -> 3 regs/thread!)
+    and optionally emits `mx.float16` straight into the 28L Q8 `routed_up+add` kernel (0 extra dispatches,
+    eliminates 28 x `BF16->FP32` unpacks across M=1..6!). `mx.compile`-pure!
+    """
+    store_s1 = (
+        "out[(size_t)t * D + d] = half(bfloat(vals[idx++] * inv_rms) * norm_w[d]);"
+        if out_half
+        else "out[(size_t)t * D + d] = bfloat(vals[idx++] * inv_rms) * norm_w[d];"
+    )
+    store_s2 = (
+        "out[(size_t)t * D + d] = half(bfloat(v * inv_rms) * norm_w[d]);"
+        if out_half
+        else "out[(size_t)t * D + d] = bfloat(v * inv_rms) * norm_w[d];"
+    )
+    src = f"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint t = threadgroup_position_in_grid.y;
+    const uint T_tot = scores_shape[0];
+    const uint TOPK = scores_shape[1];
+    const uint D = y_raw_shape[1];
+    if (t >= T_tot) return;
+
+    const size_t s_base = (size_t)t * TOPK;
+    threadgroup float sh_sc[16];
+    if (tid < TOPK) sh_sc[tid] = scores[s_base + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float ss = 0.0f;
+    if (D <= 1024u) {{
+        float vals[4];
+        uint cnt = 0u;
+        for (uint d = tid; d < D; d += 256u) {{
+            float acc = 0.0f;
+            for (uint k = 0u; k < TOPK; ++k) {{
+                acc = fma(float(y_raw[(s_base + k) * D + d]), sh_sc[k], acc);
+            }}
+            float v = float(bfloat(acc));
+            vals[cnt++] = v;
+            ss = fma(v, v, ss);
+        }}
+        float sg_s = simd_sum(ss);
+        threadgroup float sh_ss[8];
+        if (lane == 0u) sh_ss[sg] = sg_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {{
+            float tot = 0.0f;
+            for (uint i = 0u; i < 8u; ++i) tot += sh_ss[i];
+            sh_ss[0] = metal::precise::rsqrt(tot / float(D) + eps_arr[0]);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = sh_ss[0];
+        uint idx = 0u;
+        for (uint d = tid; d < D; d += 256u) {{
+            {store_s1}
+        }}
+    }} else {{
+        for (uint d = tid; d < D; d += 256u) {{
+            float acc = 0.0f;
+            for (uint k = 0u; k < TOPK; ++k) {{
+                acc = fma(float(y_raw[(s_base + k) * D + d]), sh_sc[k], acc);
+            }}
+            float v = float(bfloat(acc));
+            ss = fma(v, v, ss);
+        }}
+        float sg_s = simd_sum(ss);
+        threadgroup float sh_ss[8];
+        if (lane == 0u) sh_ss[sg] = sg_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {{
+            float tot = 0.0f;
+            for (uint i = 0u; i < 8u; ++i) tot += sh_ss[i];
+            sh_ss[0] = metal::precise::rsqrt(tot / float(D) + eps_arr[0]);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = sh_ss[0];
+        for (uint d = tid; d < D; d += 256u) {{
+            float acc = 0.0f;
+            for (uint k = 0u; k < TOPK; ++k) {{
+                acc = fma(float(y_raw[(s_base + k) * D + d]), sh_sc[k], acc);
+            }}
+            float v = float(bfloat(acc));
+            {store_s2}
+        }}
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"m1max_w20_moe_wsum_rmsnorm_dec_oh{int(out_half)}",
+        input_names=["y_raw", "scores", "norm_w", "eps_arr"],
+        output_names=["out"],
+        source=src,
+    )
+
+
+def moe_weighted_sum_rms_norm_decode(
+    y_raw: mx.array,
+    scores: mx.array,
+    norm_weight: mx.array,
+    eps: float = 1e-5,
+    *,
+    out_dtype: mx.Dtype | None = None,
+) -> mx.array:
+    """W20-ROU-UP-F16 (`#355` `W20-3`): 1-dispatch unsorted decode weighted sum + RMSNorm (`[*prefix, D]`).
+
+    Pass `out_dtype=mx.float16` to feed native FP16 directly into 28L Q8 `routed_up+add`!
+    `mx.compile`-pure (uses cached `_f32_scalar(eps)`) with bit-exact CPU fallback.
+    """
+    orig_prefix = scores.shape[:-1]
+    top_k = int(scores.shape[-1])
+    n_tok = scores.size // max(1, top_k)
+    dim = int(y_raw.shape[-1])
+    eff_out = mx.bfloat16 if out_dtype is None else out_dtype
+    if n_tok == 0 or dim == 0:
+        return mx.zeros((*orig_prefix, dim), dtype=eff_out)
+    if (
+        _METAL_AVAILABLE
+        and mx.default_device() == _GPU_DEV
+        and y_raw.dtype == mx.bfloat16
+        and norm_weight.dtype == mx.bfloat16
+        and eff_out in (mx.bfloat16, mx.float16)
+        and 1 <= top_k <= 16
+    ):
+        (out,) = _get_moe_weighted_sum_rms_norm_decode_kernel(eff_out == mx.float16)(
+            inputs=[
+                mx.contiguous(y_raw.reshape(n_tok * top_k, dim)),
+                mx.contiguous(scores.reshape(n_tok, top_k).astype(mx.float32)),
+                mx.contiguous(norm_weight.reshape(dim)),
+                _f32_scalar(eps),
+            ],
+            grid=(256, n_tok, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(*orig_prefix, dim)],
+            output_dtypes=[eff_out],
+        )
+        return out
+    y_u = y_raw.reshape(n_tok, top_k, dim)
+    routed = mx.sum(
+        y_u.astype(mx.float32) * scores.reshape(n_tok, top_k, 1).astype(mx.float32),
+        axis=-2,
+    ).astype(y_raw.dtype)
+    out = mx.fast.rms_norm(routed, norm_weight, eps).reshape(*orig_prefix, dim)
+    return out if out.dtype == eff_out else out.astype(eff_out)
 
 
 DEFAULT_PREFILL_MMA_CHUNK_ROUTES = 20480
@@ -9132,6 +10767,18 @@ W18_PREFILL_MMA_PRESETS: dict[str, dict[str, Any]] = {
     "w18_w2col_m32n128_s14_st": dict(bm=32, bn=128, n_sg=4, sg_layout="1x4", pad=0, as_pad=0, prefetch=True, swap_grid=True, w2_swap_grid=True, half_io=True, x_to_half=True, s14_mode="stream", ulong2_as=True, dual_pf=False, w16_kernel=True),
     "w18_w2col_m32n128_lut_ab": dict(bm=32, bn=128, n_sg=4, sg_layout="1x4", pad=0, as_pad=0, prefetch=True, swap_grid=True, w2_swap_grid=True, half_io=True, x_to_half=True, s14_mode="bl", w2_col_s14_mode="lut", ulong2_as=True, dual_pf=False, w16_kernel=True),
 }
+W19_PREFILL_MMA_PRESETS: dict[str, dict[str, Any]] = {
+    # Wave 19 (W19-W2COL-PREFILL-ABPIPE): full `a_nxt + b0_nxt` kk-boundary pipelining on BOTH w1 & w2_col
+    # (0 extra b regs, 0 extra SRAM on p0 = 10.25 KiB = 3 TGs/core on M1 Max!) + optional bs_pad=8 bank-conflict fix!
+    "w19_w2col_m16n64_abp_bl": dict(bm=16, bn=64, n_sg=2, sg_layout="1x2", pad=8, as_pad=8, prefetch=True, swap_grid=False, w2_swap_grid=False, half_io=True, x_to_half=True, s14_mode="bl", ulong2_as=True, dual_pf=True, w16_kernel=True, ab_pipe=True),
+    "w19_w2col_m32n64_abp_bl": dict(bm=32, bn=64, n_sg=2, sg_layout="1x2", pad=8, as_pad=8, prefetch=True, swap_grid=False, w2_swap_grid=False, half_io=True, x_to_half=True, s14_mode="bl", ulong2_as=True, dual_pf=False, w16_kernel=True, ab_pipe=True),
+    "w19_w2col_m32n128_abp_p0_bl": dict(bm=32, bn=128, n_sg=4, sg_layout="1x4", pad=0, as_pad=0, w2_as_pad=0, w2_bs_pad=0, prefetch=True, swap_grid=True, w2_swap_grid=True, half_io=True, x_to_half=True, s14_mode="bl", ulong2_as=True, dual_pf=False, w16_kernel=True, ab_pipe=True),
+    "w19_w2col_m32n128_abp_b8_bl": dict(bm=32, bn=128, n_sg=4, sg_layout="1x4", pad=0, as_pad=0, w2_as_pad=0, w2_bs_pad=8, prefetch=True, swap_grid=True, w2_swap_grid=True, half_io=True, x_to_half=True, s14_mode="bl", ulong2_as=True, dual_pf=False, w16_kernel=True, ab_pipe=True),
+    "w19_w2col_m32n128_abp_p8_bl": dict(bm=32, bn=128, n_sg=4, sg_layout="1x4", pad=0, as_pad=0, w2_as_pad=8, w2_bs_pad=8, prefetch=True, swap_grid=True, w2_swap_grid=True, half_io=True, x_to_half=True, s14_mode="bl", ulong2_as=True, dual_pf=False, w16_kernel=True, ab_pipe=True),
+    "w19_w2col_m32n128_abp_asym_p0_bl": dict(bm=32, bn=128, n_sg=4, sg_layout="1x4", pad=0, as_pad=0, w2_as_pad=0, w2_bs_pad=0, prefetch=True, swap_grid=True, w2_swap_grid=False, half_io=True, x_to_half=True, s14_mode="bl", ulong2_as=True, dual_pf=False, w16_kernel=True, ab_pipe=True),
+    "w19_w2col_m32n128_abp_asym_b8_bl": dict(bm=32, bn=128, n_sg=4, sg_layout="1x4", pad=0, as_pad=0, w2_as_pad=0, w2_bs_pad=8, prefetch=True, swap_grid=True, w2_swap_grid=False, half_io=True, x_to_half=True, s14_mode="bl", ulong2_as=True, dual_pf=False, w16_kernel=True, ab_pipe=True),
+    "w19_w2col_m32n128_abp_st": dict(bm=32, bn=128, n_sg=4, sg_layout="1x4", pad=0, as_pad=0, w2_as_pad=0, w2_bs_pad=0, prefetch=True, swap_grid=True, w2_swap_grid=True, half_io=True, x_to_half=True, s14_mode="stream", ulong2_as=True, dual_pf=False, w16_kernel=True, ab_pipe=True),
+}
 _ALL_W13_W14_PREFILL_PRESETS: dict[str, dict[str, Any]] = {
     **W13_PREFILL_MMA_PRESETS,
     **W14_PREFILL_MMA_PRESETS,
@@ -9139,10 +10786,11 @@ _ALL_W13_W14_PREFILL_PRESETS: dict[str, dict[str, Any]] = {
     **W16_PREFILL_MMA_PRESETS,
     **W17_PREFILL_MMA_PRESETS,
     **W18_PREFILL_MMA_PRESETS,
+    **W19_PREFILL_MMA_PRESETS,
 }
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=256)
 def _get_mxfp4_prefill_mma_w16_kernel(
     apply_crelu2: bool,
     bm: int = 32,
@@ -9157,6 +10805,8 @@ def _get_mxfp4_prefill_mma_w16_kernel(
     s14_mode: str = "stream",
     ulong2_as: bool = False,
     dual_pf: bool = False,
+    ab_pipe: bool = False,
+    w1_s2: bool = False,
 ) -> Any:
     """W16-P1-MOE non-NAX tiled `simdgroup_half8x8 -> float8x8` MXFP4 Prefill MMA (`0.00e+00`!).
 
@@ -9269,7 +10919,8 @@ def _get_mxfp4_prefill_mma_w16_kernel(
 
     def _mma_exact(m_cap: int) -> str:
         ti = min(tm, max(1, (m_cap + 7) // 8))
-        return f"""
+        if not ab_pipe:
+            return f"""
             #pragma unroll
             for (uint kk = 0u; kk < 32u; kk += 8u) {{
                 simdgroup_half8x8 a_frag[{ti}];
@@ -9290,6 +10941,41 @@ def _get_mxfp4_prefill_mma_w16_kernel(
                 #pragma unroll
                 for (int i = 0; i < {ti}; ++i) simdgroup_multiply_accumulate(acc[i][3], a_frag[i], b1, acc[i][3]);
             }}"""
+        # Wave 19 ab_pipe: preload a_nxt + b0_nxt before acc[i][3] -> 0 kk-boundary stall, 0 extra b regs!
+        lines = [f"""
+            simdgroup_half8x8 a_cur[{ti}], a_nxt[{ti}];
+            simdgroup_half8x8 b0, b1;
+            #pragma unroll
+            for (int i = 0; i < {ti}; ++i)
+                simdgroup_load(a_cur[i], As + (uint)i * 8u * AS_STRIDE, AS_STRIDE);
+            simdgroup_load(b0, Bs + (sg_n * 32u + 0u) * BS_STRIDE, BS_STRIDE, ulong2(0, 0), true);"""]
+        for s_k in range(4):
+            kk = s_k * 8
+            ca = "a_cur" if (s_k % 2 == 0) else "a_nxt"
+            na = "a_nxt" if (s_k % 2 == 0) else "a_cur"
+            pf = (
+                f"""#pragma unroll
+                for (int i = 0; i < {ti}; ++i) simdgroup_load({na}[i], As + (uint)i * 8u * AS_STRIDE + {(s_k+1)*8}u, AS_STRIDE);
+                simdgroup_load(b0, Bs + (sg_n * 32u + 0u) * BS_STRIDE + {(s_k+1)*8}u, BS_STRIDE, ulong2(0, 0), true);"""
+                if s_k < 3
+                else ""
+            )
+            lines.append(f"""
+            {{
+                simdgroup_load(b1, Bs + (sg_n * 32u + 8u) * BS_STRIDE + {kk}u, BS_STRIDE, ulong2(0, 0), true);
+                #pragma unroll
+                for (int i = 0; i < {ti}; ++i) simdgroup_multiply_accumulate(acc[i][0], {ca}[i], b0, acc[i][0]);
+                simdgroup_load(b0, Bs + (sg_n * 32u + 16u) * BS_STRIDE + {kk}u, BS_STRIDE, ulong2(0, 0), true);
+                #pragma unroll
+                for (int i = 0; i < {ti}; ++i) simdgroup_multiply_accumulate(acc[i][1], {ca}[i], b1, acc[i][1]);
+                simdgroup_load(b1, Bs + (sg_n * 32u + 24u) * BS_STRIDE + {kk}u, BS_STRIDE, ulong2(0, 0), true);
+                #pragma unroll
+                for (int i = 0; i < {ti}; ++i) simdgroup_multiply_accumulate(acc[i][2], {ca}[i], b0, acc[i][2]);
+                {pf}
+                #pragma unroll
+                for (int i = 0; i < {ti}; ++i) simdgroup_multiply_accumulate(acc[i][3], {ca}[i], b1, acc[i][3]);
+            }}""")
+        return "\n".join(lines)
 
     def _store_ep(m_cap: int, safe: bool) -> str:
         n_passes = max(1, (m_cap + 15) // 16)
@@ -9373,6 +11059,14 @@ def _get_mxfp4_prefill_mma_w16_kernel(
         av1_init = f"\n        {_a_reg_type()} av1 = {_a_load_expr('0u', '1')};" if two_a else ""
         av1_pf = f"\n                av1 = {_a_load_expr('g + 1u', '1')};" if two_a else ""
         av1_cur = f" {_a_reg_type()} av1 = {_a_load_expr('g', '1')};" if two_a else ""
+        if w1_s2:
+            sc_init = "uint s_cur = ok_b ? s2_u32[(size_t)(n0 + tid) * 2u] : 0u;"
+            sc_decode = f"const uint sc_v = (s_cur & 0xFFu) + ((s_cur >> 8) & 3u); s_cur = (s_cur & 0xFFu) | ((s_cur >> 2) & 0xFFFFFF00u); if (ok_b) {{ {fn_bs}(pk, sc_v, bdst); }}"
+            sc_pf = "if (g == 11u) s_cur = s2_u32[(size_t)(n0 + tid) * 2u + 1u];"
+        else:
+            sc_init = "uint8_t sc_u = ok_b ? s_exp[w_base] : uint8_t(0);"
+            sc_decode = f"if (ok_b) {{ {fn_bs}(pk, uint(sc_u), bdst); }}"
+            sc_pf = "sc_u = s_exp[w_base + g + 1u];"
         if dual_pf:
             return f"""
         simdgroup_float8x8 acc[{tm_alloc}][4];
@@ -9386,12 +11080,12 @@ def _get_mxfp4_prefill_mma_w16_kernel(
         const size_t w_base = (size_t)(n0 + tid) * K32;
         {_a_reg_type()} av = {_a_load_expr("0u")};{av1_init}
         uint4 pk = ok_b ? w4_exp[w_base] : uint4(0u);
-        uint8_t sc_u = ok_b ? s_exp[w_base] : uint8_t(0);
+        {sc_init}
         for (uint g = 0u; g < K32; ++g) {{
             {_a_store_stmt(m_cap)}
             {{
                 threadgroup uint4* bdst = (threadgroup uint4*)(Bs + tid * BS_STRIDE);
-                if (ok_b) {{ {fn_bs}(pk, uint(sc_u), bdst); }}
+                {sc_decode}
                 else {{ bdst[0] = uint4(0u); bdst[1] = uint4(0u); bdst[2] = uint4(0u); bdst[3] = uint4(0u); }}
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -9399,7 +11093,7 @@ def _get_mxfp4_prefill_mma_w16_kernel(
                 av = {_a_load_expr("g + 1u")};{av1_pf}
                 if (ok_b) {{
                     pk = w4_exp[w_base + g + 1u];
-                    sc_u = s_exp[w_base + g + 1u];
+                    {sc_pf}
                 }}
             }}
             {_mma_exact(m_cap)}
@@ -9417,18 +11111,18 @@ def _get_mxfp4_prefill_mma_w16_kernel(
         const bool ok_b = ({cond_b});
         const size_t w_base = (size_t)(n0 + tid) * K32;
         uint4 pk = ok_b ? w4_exp[w_base] : uint4(0u);
-        uint8_t sc_u = ok_b ? s_exp[w_base] : uint8_t(0);
+        {sc_init}
         for (uint g = 0u; g < K32; ++g) {{
             {{ {_a_reg_type()} av = {_a_load_expr("g")};{av1_cur} {_a_store_stmt(m_cap)} }}
             {{
                 threadgroup uint4* bdst = (threadgroup uint4*)(Bs + tid * BS_STRIDE);
-                if (ok_b) {{ {fn_bs}(pk, uint(sc_u), bdst); }}
+                {sc_decode}
                 else {{ bdst[0] = uint4(0u); bdst[1] = uint4(0u); bdst[2] = uint4(0u); bdst[3] = uint4(0u); }}
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (g + 1u < K32 && ok_b) {{
                 pk = w4_exp[w_base + g + 1u];
-                sc_u = s_exp[w_base + g + 1u];
+                {sc_pf}
             }}
             {_mma_exact(m_cap)}
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -9462,6 +11156,11 @@ def _get_mxfp4_prefill_mma_w16_kernel(
     else if (m_len <= 8u) {{ {_run_branch(8, True)} }}
     else {{ {_run_branch(16, True)} }}"""
 
+    s_w16_decl = (
+        "const device uint* s2_u32 = ((const device uint*)scales) + (size_t)eid * N * 2u;"
+        if w1_s2
+        else "const device uint8_t* s_exp = scales + (size_t)eid * N * K32;"
+    )
     src = f"""
     constexpr uint BN = {bn}u;
     constexpr uint AS_STRIDE = {as_stride}u;
@@ -9479,7 +11178,7 @@ def _get_mxfp4_prefill_mma_w16_kernel(
     constexpr uint K32 = K >> 5;
     {x_ptr_decl}
     const device uint4* w4_exp = ((const device uint4*)w) + (size_t)eid * N * K32;
-    const device uint8_t* s_exp = scales + (size_t)eid * N * K32;
+    {s_w16_decl}
     threadgroup uint4 sram_buf[{sram_u4}];
     threadgroup half* As = (threadgroup half*)sram_buf;
     threadgroup half* Bs = As + {as_elems}u;
@@ -9490,7 +11189,7 @@ def _get_mxfp4_prefill_mma_w16_kernel(
         name=(
             f"m1max_w16_mma_w{1 if apply_crelu2 else 2}_m{bm}n{bn}_hi{int(half_in)}_ho{int(half_out)}"
             f"_ap{as_pad}_bp{bs_pad}_gx{int(gather_x)}_sw{int(swap_grid)}_{s14_mode}"
-            f"_u2{int(ulong2_as)}_dpf{int(dual_pf)}"
+            f"_u2{int(ulong2_as)}_dpf{int(dual_pf)}_abp{int(ab_pipe)}_s2{int(w1_s2)}"
         ),
         input_names=inputs,
         output_names=["out"],
@@ -9545,6 +11244,14 @@ inline half col_e8m0_s14_bl_h(uint su) {
     return (su >= 103u) ? as_type<half>(ushort((su - 98u) << 10)) : half(0.0h);
 }
 
+// Wave 20 (W20-S4-SCALES-COL): Exact lossless 4-bit delta scale unpacker for prefill `w2_col`.
+inline uint col_unpack_s4_e8m0(uint pk32, uint col_in_8, uint sb) {
+    const uint nib = (pk32 >> (col_in_8 << 2)) & 0xFu;
+    const uint base = sb & 0xFFu;
+    if ((sb & 0x8000u) == 0u) return base + nib;
+    return (nib == 0u) ? 0u : (base + nib - 1u);
+}
+
 inline uint4 col_dec8_s14_swz(uint q, half4 p01, half4 p23) {
     half2 v0 = as_type<half2>(((q & 0x00070007u) << 9) | ((q & 0x00080008u) << 12)) * p01.xy;
     half2 v1 = as_type<half2>(((q & 0x00700070u) << 5) | ((q & 0x00800080u) << 8))  * p01.zw;
@@ -9597,7 +11304,7 @@ inline void decode_bs_col_s14_st_swz_u4(
     )
 
 
-@lru_cache(maxsize=96)
+@lru_cache(maxsize=256)
 def _get_mxfp4_prefill_mma_w2_col_kernel(
     bm: int = 32,
     bn: int = 128,
@@ -9607,11 +11314,16 @@ def _get_mxfp4_prefill_mma_w2_col_kernel(
     swap_grid: bool = True,
     dual_pf: bool = False,
     s14_mode: str = "stream",
+    ab_pipe: bool = False,
+    s4_scales: bool = False,
+    s4_fast: bool = False,
+    s2_scales: bool = False,
 ) -> Any:
-    """W17/W18-W2COL-PREFILL non-transposed column-major `w2_col` Prefill MMA (`0.00e+00`!).
+    """W17/W18/W20-W2COL-PREFILL non-transposed column-major `w2_col` Prefill MMA (`0.00e+00`!).
 
-    Reads in-place repacked `w2_col [E, K, N//8] u32` & `scales_col [E, K//32, N] u8` directly
-    with ZERO extra RAM and NON-TRANSPOSED `simdgroup_load(..., transpose=false)`:
+    Reads in-place repacked `w2_col [E, K, N//8] u32` & `scales_col [E, K//32, N] u8` (or
+    W20 strictly-lossless `s_col4 [E, K//32, N//8] u32 + s_base [E, K//32] u16` when
+    `s4_scales=True`) directly with ZERO extra RAM and NON-TRANSPOSED `simdgroup_load`:
     - `s14_mode="bl"` (W18 default for `W17/W18` presets): 0-LUT pure-shift `col_dec8_s14_swz`
       with swizzled `Sc_sh` (beats BOTH C19 LUT `1.02-1.04x` AND row-major `w17` `1.01-1.03x`!).
     - `s14_mode="stream"`: 0-LUT pure-shift + rare `su >= 129` outlier fix (`0.00e+00` across
@@ -9635,6 +11347,47 @@ def _get_mxfp4_prefill_mma_w2_col_kernel(
     dn4_cnt = bn // 32
     dn4_mask = dn4_cnt - 1
     dn4_shift = 2 if bn == 128 else 1
+    eff_s2 = bool(s2_scales)
+    eff_s4 = bool(s4_scales and not eff_s2)
+    eff_s4_fast = bool(eff_s4 and s4_fast)
+    if eff_s2:
+        # W21-W2-S2: 0-branch, 0 extra index-reg 2-bit scales_col (`n0 % 16 == 0 -> (n0+tid)&15 == tid&15`).
+        s_ptr_decl = (
+            "constexpr uint N16 = N >> 4;\n"
+            "    const device uint* s2_col = s_col + (size_t)eid * K32 * N16 + ((n0 + tid) >> 4);\n"
+            "    const device ushort* sb_exp = s_base + (size_t)eid * K32;"
+        )
+        sc_col_decl = ""
+        su0_expr = "(uint(sb_exp[0]) + ((s2_col[0] >> ((tid & 15u) << 1)) & 3u))"
+        s_nxt_load = "if (ok_s) s_nxt = uint8_t(uint(sb_exp[g + 1u]) + ((s2_col[(size_t)(g + 1u) * N16] >> ((tid & 15u) << 1)) & 3u));"
+        in_names = ["x", "w_col", "s_col", "s_base", "tile_eid", "tile_m_start", "tile_m_len"]
+    elif eff_s4_fast:
+        # 0-branch, 0 extra index-reg s4 fast path (n0 % 8 == 0 -> (n0+tid)&7 == tid&7; max(s_base) < 226 -> no zeros!)
+        s_ptr_decl = (
+            "constexpr uint N8 = N >> 3;\n"
+            "    const device uint* s4_col = s_col + (size_t)eid * K32 * N8 + ((n0 + tid) >> 3);\n"
+            "    const device ushort* sb_exp = s_base + (size_t)eid * K32;"
+        )
+        sc_col_decl = ""
+        su0_expr = "(uint(sb_exp[0]) + ((s4_col[0] >> ((tid & 7u) << 2)) & 0xFu))"
+        s_nxt_load = "if (ok_s) s_nxt = uint8_t(uint(sb_exp[g + 1u]) + ((s4_col[(size_t)(g + 1u) * N8] >> ((tid & 7u) << 2)) & 0xFu));"
+        in_names = ["x", "w_col", "s_col", "s_base", "tile_eid", "tile_m_start", "tile_m_len"]
+    elif eff_s4:
+        s_ptr_decl = (
+            "constexpr uint N8 = N >> 3;\n"
+            "    const device uint* s4_exp = s_col + (size_t)eid * K32 * N8;\n"
+            "    const device ushort* sb_exp = s_base + (size_t)eid * K32;"
+        )
+        sc_col_decl = "const uint s_col_u32 = (n0 + tid) >> 3;\n        const uint s_col_nib = (n0 + tid) & 7u;"
+        su0_expr = "col_unpack_s4_e8m0(s4_exp[s_col_u32], s_col_nib, uint(sb_exp[0]))"
+        s_nxt_load = "if (ok_s) s_nxt = uint8_t(col_unpack_s4_e8m0(s4_exp[(size_t)(g + 1u) * N8 + s_col_u32], s_col_nib, uint(sb_exp[g + 1u])));"
+        in_names = ["x", "w_col", "s_col", "s_base", "tile_eid", "tile_m_start", "tile_m_len"]
+    else:
+        s_ptr_decl = "const device uint8_t* s_exp = s_col + (size_t)eid * K32 * N;"
+        sc_col_decl = ""
+        su0_expr = "uint(s_exp[n0 + tid])"
+        s_nxt_load = "if (ok_s) s_nxt = s_exp[(size_t)(g + 1u) * N + n0 + tid];"
+        in_names = ["x", "w_col", "s_col", "tile_eid", "tile_m_start", "tile_m_len"]
 
     grid_expr = (
         f"const uint t_idx = threadgroup_position_in_grid.x;\n    const uint n0 = threadgroup_position_in_grid.y * {bn}u;"
@@ -9644,7 +11397,8 @@ def _get_mxfp4_prefill_mma_w2_col_kernel(
 
     def _mma(m_cap: int) -> str:
         ti = min(tm, max(1, (m_cap + 7) // 8))
-        return f"""
+        if not ab_pipe:
+            return f"""
             #pragma unroll
             for (uint kk = 0u; kk < 32u; kk += 8u) {{
                 simdgroup_half8x8 a_frag[{ti}];
@@ -9665,6 +11419,41 @@ def _get_mxfp4_prefill_mma_w2_col_kernel(
                 #pragma unroll
                 for (int i = 0; i < {ti}; ++i) simdgroup_multiply_accumulate(acc[i][3], a_frag[i], b1, acc[i][3]);
             }}"""
+        # Wave 19 ab_pipe: preload a_nxt + b0_nxt before acc[i][3] -> 0 kk-boundary stall, 0 extra b regs!
+        lines = [f"""
+            simdgroup_half8x8 a_cur[{ti}], a_nxt[{ti}];
+            simdgroup_half8x8 b0, b1;
+            #pragma unroll
+            for (int i = 0; i < {ti}; ++i)
+                simdgroup_load(a_cur[i], As + (uint)i * 8u * AS_STRIDE, AS_STRIDE);
+            simdgroup_load(b0, Bs + sg_n * 32u + 0u, BS_STRIDE, ulong2(0, 0), false);"""]
+        for s_k in range(4):
+            kk = s_k * 8
+            ca = "a_cur" if (s_k % 2 == 0) else "a_nxt"
+            na = "a_nxt" if (s_k % 2 == 0) else "a_cur"
+            pf = (
+                f"""#pragma unroll
+                for (int i = 0; i < {ti}; ++i) simdgroup_load({na}[i], As + (uint)i * 8u * AS_STRIDE + {(s_k+1)*8}u, AS_STRIDE);
+                simdgroup_load(b0, Bs + {(s_k+1)*8}u * BS_STRIDE + sg_n * 32u + 0u, BS_STRIDE, ulong2(0, 0), false);"""
+                if s_k < 3
+                else ""
+            )
+            lines.append(f"""
+            {{
+                simdgroup_load(b1, Bs + {kk}u * BS_STRIDE + sg_n * 32u + 8u,  BS_STRIDE, ulong2(0, 0), false);
+                #pragma unroll
+                for (int i = 0; i < {ti}; ++i) simdgroup_multiply_accumulate(acc[i][0], {ca}[i], b0, acc[i][0]);
+                simdgroup_load(b0, Bs + {kk}u * BS_STRIDE + sg_n * 32u + 16u, BS_STRIDE, ulong2(0, 0), false);
+                #pragma unroll
+                for (int i = 0; i < {ti}; ++i) simdgroup_multiply_accumulate(acc[i][1], {ca}[i], b1, acc[i][1]);
+                simdgroup_load(b1, Bs + {kk}u * BS_STRIDE + sg_n * 32u + 24u, BS_STRIDE, ulong2(0, 0), false);
+                #pragma unroll
+                for (int i = 0; i < {ti}; ++i) simdgroup_multiply_accumulate(acc[i][2], {ca}[i], b0, acc[i][2]);
+                {pf}
+                #pragma unroll
+                for (int i = 0; i < {ti}; ++i) simdgroup_multiply_accumulate(acc[i][3], {ca}[i], b1, acc[i][3]);
+            }}""")
+        return "\n".join(lines)
 
     def _ep(m_cap: int, safe: bool) -> str:
         n_passes = max(1, (m_cap + 15) // 16)
@@ -9714,29 +11503,29 @@ def _get_mxfp4_prefill_mma_w2_col_kernel(
         return "\n".join(passes)
 
     if s14_mode == "lut":
-        sc_dst_decl = ""
+        sc_dst_decl = sc_col_decl
         sc_init_bar = ""
-        sc_init_stmt = "Sc_sh[tid] = ok_s ? col_e8m0_p2_h(uint(s_exp[n0 + tid])) : 0.0h;"
+        sc_init_stmt = f"Sc_sh[tid] = ok_s ? col_e8m0_p2_h({su0_expr}) : 0.0h;"
         sc_decode_stmt = "decode_bs_col_d4_u4(pk, ((const threadgroup half4*)Sc_sh) + (dn4 << 3), bdst4);"
         sc_loop_stmt = "if (g + 1u < K32 && ok_s) Sc_sh[tid] = col_e8m0_p2_h(uint(s_nxt));"
         hi_decls = ""
     elif s14_mode == "bl":
-        sc_dst_decl = "const uint sc_dst = (tid & ~7u) | ((tid & 3u) << 1) | ((tid >> 2) & 1u);"
+        sc_dst_decl = (f"{sc_col_decl}\n        " if sc_col_decl else "") + "const uint sc_dst = (tid & ~7u) | ((tid & 3u) << 1) | ((tid >> 2) & 1u);"
         sc_init_bar = ""
-        sc_init_stmt = "Sc_sh[sc_dst] = ok_s ? col_e8m0_s14_bl_h(uint(s_exp[n0 + tid])) : 0.0h;"
+        sc_init_stmt = f"Sc_sh[sc_dst] = ok_s ? col_e8m0_s14_bl_h({su0_expr}) : 0.0h;"
         sc_decode_stmt = "decode_bs_col_s14_swz_u4(pk, ((const threadgroup half4*)Sc_sh) + (dn4 << 3), bdst4);"
         sc_loop_stmt = "if (g + 1u < K32 && ok_s) Sc_sh[sc_dst] = col_e8m0_s14_bl_h(uint(s_nxt));"
         hi_decls = ""
     else:
-        sc_dst_decl = "const uint sc_dst = (tid & ~7u) | ((tid & 3u) << 1) | ((tid >> 2) & 1u);"
+        sc_dst_decl = (f"{sc_col_decl}\n        " if sc_col_decl else "") + "const uint sc_dst = (tid & ~7u) | ((tid & 3u) << 1) | ((tid >> 2) & 1u);"
         sc_init_bar = "if (tid == 0u) hi_flag = 0u;\n        threadgroup_barrier(mem_flags::mem_threadgroup);"
-        sc_init_stmt = """{
-            const uint su_v = ok_s ? uint(s_exp[n0 + tid]) : 0u;
+        sc_init_stmt = f"""{{
+            const uint su_v = ok_s ? {su0_expr} : 0u;
             const bool is_hi = (su_v >= 129u);
             Sc_sh[sc_dst] = is_hi ? 16384.0h : col_e8m0_s14_bl_h(su_v);
             Sc_hi_sh[tid] = is_hi ? half(e8m0_to_float(su_v)) : 1.0h;
             if (is_hi) hi_flag = 1u;
-        }"""
+        }}"""
         sc_decode_stmt = "decode_bs_col_s14_st_swz_u4(pk, ((const threadgroup half4*)Sc_sh) + (dn4 << 3), ((const threadgroup half4*)Sc_hi_sh) + (dn4 << 3), (hi_flag != 0u), bdst4);"
         sc_loop_stmt = """if (g + 1u < K32 && tid == 0u) hi_flag = 0u;
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -9832,7 +11621,7 @@ def _get_mxfp4_prefill_mma_w2_col_kernel(
             if (g + 1u < K32) {{
                 {a_pf}
                 if (ok_b) pk = w4_col_exp[(size_t)(((g + 1u) << 5) + dk) * N32 + n32_base];
-                if (ok_s) s_nxt = s_exp[(size_t)(g + 1u) * N + n0 + tid];
+                {s_nxt_load}
             }}
             {_mma(m_cap)}
             {sc_loop_stmt}
@@ -9871,7 +11660,7 @@ def _get_mxfp4_prefill_mma_w2_col_kernel(
     constexpr uint N32 = N >> 5;
     const device ulong2* h_u2 = (const device ulong2*)x;
     const device uint4* w4_col_exp = ((const device uint4*)w_col) + (size_t)eid * K * N32;
-    const device uint8_t* s_exp = s_col + (size_t)eid * K32 * N;
+    {s_ptr_decl}
 
     threadgroup uint4 sram_buf[{sram_u4}];
     threadgroup half* As = (threadgroup half*)sram_buf;
@@ -9882,8 +11671,8 @@ def _get_mxfp4_prefill_mma_w2_col_kernel(
     {disp}
     """
     return mx.fast.metal_kernel(
-        name=f"m1max_w18_w2col_mma_m{bm}n{bn}_ap{as_pad}_bp{bs_pad}_sw{int(swap_grid)}_dp{int(dual_pf)}_{s14_mode}",
-        input_names=["x", "w_col", "s_col", "tile_eid", "tile_m_start", "tile_m_len"],
+        name=f"m1max_w20_w2col_mma_m{bm}n{bn}_ap{as_pad}_bp{bs_pad}_sw{int(swap_grid)}_dp{int(dual_pf)}_{s14_mode}_abp{int(ab_pipe)}_s4{int(eff_s4)}_f{int(eff_s4_fast)}_s2{int(eff_s2)}",
+        input_names=in_names,
         output_names=["out"],
         source=src,
         header=_get_mxfp4_prefill_mma_w2_col_header(),
@@ -9907,8 +11696,11 @@ def mxfp4_prefill_mma_w2_col(
     swap_grid: bool = True,
     dual_pf: bool = False,
     s14_mode: str = "stream",
+    ab_pipe: bool = False,
+    s_base: mx.array | None = None,
+    s4_fast: bool = False,
 ) -> mx.array:
-    """W17/W18-W2COL-PREFILL non-transposed column-major `w2_col` tiled Prefill MMA."""
+    """W17/W18/W19/W20/W21-W2COL-PREFILL non-transposed column-major `w2_col` tiled Prefill MMA."""
     m_tot = h_sorted.shape[0]
     in_dim = h_sorted.shape[-1]
     out_dim = w_col.shape[2] * 8
@@ -9917,25 +11709,24 @@ def mxfp4_prefill_mma_w2_col(
     eff_bn = 128 if (bn == 128 and eff_bm == 32) else 64
     eff_nsg = 4 if eff_bn == 128 else 2
     eff_ap = (0 if eff_bn == 128 else 8) if as_pad is None else as_pad
-    # Keep total SRAM <= 10.25-10.50 KiB (3 TGs/core on M1 Max) for bn=128 and <= 6.25 KiB (5 TGs/core) for m32n64!
     eff_bp = (8 if (eff_bm == 16 and eff_bn == 64) else 0) if bs_pad is None else bs_pad
-    if eff_bn == 128 and eff_bp > 0:
-        eff_bp = 0
     eff_s14 = s14_mode if s14_mode in ("bl", "stream", "lut") else "stream"
+    use_pk = bool(s_base is not None and s_col.dtype == mx.uint32)
+    use_s2 = bool(use_pk and s_col.shape[2] == (out_dim // 16))
+    use_s4 = bool(use_pk and not use_s2)
     nt = eff_nsg * 32
     n_blocks = (out_dim + eff_bn - 1) // eff_bn
     grid = (max_tiles * nt, n_blocks, 1) if swap_grid else (n_blocks * nt, max_tiles, 1)
+    k_inputs = (
+        [mx.contiguous(h_in.reshape(m_tot, in_dim)), w_col, s_col, s_base, tile_eid, tile_m_start, tile_m_len]
+        if use_pk
+        else [mx.contiguous(h_in.reshape(m_tot, in_dim)), w_col, s_col, tile_eid, tile_m_start, tile_m_len]
+    )
     (out,) = _get_mxfp4_prefill_mma_w2_col_kernel(
-        eff_bm, eff_bn, eff_nsg, eff_ap, eff_bp, swap_grid, dual_pf, eff_s14
+        eff_bm, eff_bn, eff_nsg, eff_ap, eff_bp, swap_grid, dual_pf, eff_s14, ab_pipe,
+        use_s4, bool(use_s4 and s4_fast), use_s2,
     )(
-        inputs=[
-            mx.contiguous(h_in.reshape(m_tot, in_dim)),
-            w_col,
-            s_col,
-            tile_eid,
-            tile_m_start,
-            tile_m_len,
-        ],
+        inputs=k_inputs,
         template=_tpl_nk(out_dim, in_dim),
         grid=grid,
         threadgroup=(nt, 1, 1),
@@ -10570,10 +12361,15 @@ def mxfp4_prefill_mma_w1_crelu2(
     w16_kernel: bool = False,
     ulong2_as: bool = False,
     dual_pf: bool = False,
+    ab_pipe: bool = False,
+    w1_s2: bool = False,
 ) -> mx.array:
-    """W7-P1 / W8-P1b / W10-P1 / W11-P1 / W13-P1 / W14-P1 / W15-P1 / W16-P1 tiled MMA `w1 + clamped_relu2`."""
+    """W7-P1 / W8-P1b / W10-P1 / W11-P1 / W13-P1 / W14-P1 / W15-P1 / W16-P1 / W19-P1 / W21-P1 tiled MMA `w1 + clamped_relu2`."""
     in_dim = x_sorted.shape[-1]
     out_dim = weight.shape[1]
+    eff_w1_s2 = bool(
+        w1_s2 or (scales.dtype == mx.uint32 and scales.ndim == 3 and scales.shape[2] == 2)
+    )
     gather_x = tok_ids is not None
     m_tot = tok_ids.shape[0] if gather_x else x_sorted.shape[0]
     x_rows = x_sorted.size // max(1, in_dim)
@@ -10598,7 +12394,7 @@ def mxfp4_prefill_mma_w1_crelu2(
         grid = (max_tiles * nt, n_blocks, 1) if swap_grid else (n_blocks * nt, max_tiles, 1)
         (out,) = _get_mxfp4_prefill_mma_w16_kernel(
             True, bm, bn, n_sg, eff_half_in, half_io, eff_as_pad, eff_pad, gather_x, swap_grid,
-            s14_mode if s14_mode in ("bl", "stream") else "stream", ulong2_as, dual_pf,
+            s14_mode if s14_mode in ("bl", "stream") else "stream", ulong2_as, dual_pf, ab_pipe, eff_w1_s2,
         )(
             inputs=k_inputs,
             template=_tpl_nk(out_dim, in_dim),
@@ -10608,6 +12404,9 @@ def mxfp4_prefill_mma_w1_crelu2(
             output_dtypes=[mx.float16 if half_io else mx.bfloat16],
         )
         return out
+    if eff_w1_s2:
+        # Legacy prefill MMA fallback (w13 / non-w16 / float32 / hoist_scale): lossless unpack to uint8.
+        k_inputs[2] = unpack_w1_scales_s2(scales, in_dim // 32)
     use_w13 = (
         in_dtype == "half"
         and not hoist_scale
@@ -10684,8 +12483,9 @@ def mxfp4_prefill_mma_w2(
     w16_kernel: bool = False,
     ulong2_as: bool = False,
     dual_pf: bool = False,
+    ab_pipe: bool = False,
 ) -> mx.array:
-    """W7-P1 / W8-P1b / W10-P1 / W11-P1 / W13-P1 / W14-P1 / W15-P1 / W16-P1 tiled MMA `w2` down-proj."""
+    """W7-P1 / W8-P1b / W10-P1 / W11-P1 / W13-P1 / W14-P1 / W15-P1 / W16-P1 / W19-P1 tiled MMA `w2` down-proj."""
     m_tot = h_sorted.shape[0]
     in_dim = h_sorted.shape[-1]
     out_dim = weight.shape[1]
@@ -10698,7 +12498,7 @@ def mxfp4_prefill_mma_w2(
         grid = (max_tiles * nt, n_blocks, 1) if swap_grid else (n_blocks * nt, max_tiles, 1)
         (out,) = _get_mxfp4_prefill_mma_w16_kernel(
             False, bm, bn, n_sg, eff_half_in, False, eff_as_pad, eff_pad, False, swap_grid,
-            s14_mode if s14_mode in ("bl", "stream") else "stream", ulong2_as, dual_pf,
+            s14_mode if s14_mode in ("bl", "stream") else "stream", ulong2_as, dual_pf, ab_pipe,
         )(
             inputs=[
                 mx.contiguous(h_sorted.reshape(m_tot, in_dim)),
@@ -10785,7 +12585,7 @@ def can_use_mxfp4_prefill_mma(
         not _METAL_AVAILABLE
         or getattr(switch_mlp, "training", False)
         or mx.default_device() != _GPU_DEV
-        or x.dtype != mx.bfloat16
+        or x.dtype not in (mx.bfloat16, mx.float16)
         or indices.size == 0
         or indices.ndim < 2
         or x.shape[:-1] != indices.shape[:-1]
@@ -10829,6 +12629,7 @@ def switch_mlp_prefill_mma_forward(
     routed_norm_weight: mx.array | None = None,
     routed_norm_eps: float = 1e-5,
     moe_weighted_sum_rms_norm_fn: Any | None = None,
+    routed_norm_out_dtype: mx.Dtype | None = None,
 ) -> mx.array:
     """Drop-in W7-P1..W15-P1 non-NAX tiled MMA SwitchMLP forward for MXFP4 prefill.
 
@@ -10846,6 +12647,9 @@ def switch_mlp_prefill_mma_forward(
         w16_kernel = False
         ulong2_as = False
         dual_pf = False
+        ab_pipe = False
+        w2_as_pad: int | None = None
+        w2_bs_pad: int | None = None
         if prefill_mma_preset in (
             "w13_auto",
             "w14_auto",
@@ -10857,9 +12661,26 @@ def switch_mlp_prefill_mma_forward(
             "w17_auto_asym",
             "w18_auto",
             "w18_auto_asym",
+            "w19_auto",
+            "w19_auto_asym",
+            "w19_auto_b8",
+            "w19_auto_asym_b8",
         ):
             n_tok_pre = indices.size // max(1, indices.shape[-1])
-            if prefill_mma_preset in ("w17_auto", "w18_auto"):
+            if prefill_mma_preset in ("w19_auto", "w19_auto_asym", "w19_auto_b8", "w19_auto_asym_b8"):
+                if n_tok_pre <= 384:
+                    p_key = "w19_w2col_m16n64_abp_bl"
+                elif n_tok_pre <= 1536:
+                    p_key = "w19_w2col_m32n64_abp_bl"
+                elif prefill_mma_preset == "w19_auto_asym_b8":
+                    p_key = "w19_w2col_m32n128_abp_asym_b8_bl"
+                elif prefill_mma_preset == "w19_auto_b8":
+                    p_key = "w19_w2col_m32n128_abp_b8_bl"
+                elif prefill_mma_preset == "w19_auto_asym":
+                    p_key = "w19_w2col_m32n128_abp_asym_p0_bl"
+                else:
+                    p_key = "w19_w2col_m32n128_abp_p0_bl"
+            elif prefill_mma_preset in ("w17_auto", "w18_auto"):
                 if n_tok_pre <= 384:
                     p_key = "w18_w2col_m16n64_s14_bl" if prefill_mma_preset == "w18_auto" else "w17_m16n64_dpf_u2_bl"
                 elif n_tok_pre <= 1536:
@@ -10895,7 +12716,7 @@ def switch_mlp_prefill_mma_forward(
         if p_key not in _ALL_W13_W14_PREFILL_PRESETS:
             raise ValueError(
                 f"Unknown prefill_mma_preset: {prefill_mma_preset!r}. "
-                f"Valid auto presets: w13_auto, w14_auto, w14_auto_lowmem, w15_auto, w16_auto, w16_auto_bl, w17_auto, w17_auto_asym, w18_auto, w18_auto_asym; "
+                f"Valid auto presets: w13_auto, w14_auto, w14_auto_lowmem, w15_auto, w16_auto, w16_auto_bl, w17_auto, w17_auto_asym, w18_auto, w18_auto_asym, w19_auto, w19_auto_asym, w19_auto_b8, w19_auto_asym_b8; "
                 f"or explicit preset in _ALL_W13_W14_PREFILL_PRESETS ({len(_ALL_W13_W14_PREFILL_PRESETS)} registered)."
             )
         cfg = _ALL_W13_W14_PREFILL_PRESETS[p_key]
@@ -10905,6 +12726,8 @@ def switch_mlp_prefill_mma_forward(
         sg_layout = cfg["sg_layout"]
         pad = cfg["pad"]
         as_pad = cfg.get("as_pad", as_pad)
+        w2_as_pad = cfg.get("w2_as_pad", None)
+        w2_bs_pad = cfg.get("w2_bs_pad", None)
         prefetch = cfg["prefetch"]
         swap_grid = cfg["swap_grid"]
         w2_swap_grid = cfg.get("w2_swap_grid", swap_grid)
@@ -10918,6 +12741,7 @@ def switch_mlp_prefill_mma_forward(
         w16_kernel = bool(cfg.get("w16_kernel", False))
         ulong2_as = bool(cfg.get("ulong2_as", False))
         dual_pf = bool(cfg.get("dual_pf", False))
+        ab_pipe = bool(cfg.get("ab_pipe", False))
     else:
         w2_swap_grid = None
         w2_col_s14_mode = None
@@ -10925,6 +12749,9 @@ def switch_mlp_prefill_mma_forward(
         w16_kernel = False
         ulong2_as = False
         dual_pf = False
+        ab_pipe = False
+        w2_as_pad = None
+        w2_bs_pad = None
     eff_w2_swap_grid = swap_grid if w2_swap_grid is None else w2_swap_grid
     if bm is None:
         bm = 32 if (n_sg == 4 or in_dtype == "float" or bn == 128) else 16
@@ -10951,7 +12778,10 @@ def switch_mlp_prefill_mma_forward(
 
     num_experts = int(sw.w1.weight.shape[0])
     in_dim = int(x.shape[-1])
+    is_w1_s2 = _is_w1_scales_s2(sw)
     is_w2_col = _is_w2_col_major(sw)
+    w2_s_base = _get_w2_scales_base(sw) if is_w2_col else None
+    w2_s4_fast = _get_w2_scales_s4_fast(sw) if w2_s_base is not None else False
     if gather_x:
         idx_sorted, tok_ids, inv_order = moe_prefill_sort_fast(indices)
         n_routes = int(idx_sorted.size)
@@ -10998,10 +12828,14 @@ def switch_mlp_prefill_mma_forward(
                 bm=32 if bm == 64 else bm,
                 bn=bn,
                 n_sg=n_sg,
-                as_pad=as_pad,
+                as_pad=as_pad if w2_as_pad is None else w2_as_pad,
+                bs_pad=w2_bs_pad,
                 swap_grid=eff_w2_swap_grid,
                 dual_pf=dual_pf if (bm == 16 and bn == 64) else False,
                 s14_mode=eff_w2col_s14,
+                ab_pipe=ab_pipe,
+                s_base=w2_s_base,
+                s4_fast=w2_s4_fast,
             )
         return mxfp4_prefill_mma_w2(
             h_in,
@@ -11030,6 +12864,7 @@ def switch_mlp_prefill_mma_forward(
             w16_kernel=w16_kernel,
             ulong2_as=ulong2_as,
             dual_pf=dual_pf,
+            ab_pipe=ab_pipe,
         )
 
     chunk_lim = max(64, int(max_routes_per_eval)) if max_routes_per_eval else 0
@@ -11076,6 +12911,8 @@ def switch_mlp_prefill_mma_forward(
                 w16_kernel=w16_kernel,
                 ulong2_as=ulong2_as,
                 dual_pf=dual_pf,
+                ab_pipe=ab_pipe,
+                w1_s2=is_w1_s2,
             )
             y_c = _run_prefill_w2(h_c, idx_c, te, tms, tml, max_t).reshape(end - start, 1, in_dim)
             del h_c
@@ -11132,16 +12969,23 @@ def switch_mlp_prefill_mma_forward(
             w16_kernel=w16_kernel,
             ulong2_as=ulong2_as,
             dual_pf=dual_pf,
+            ab_pipe=ab_pipe,
+            w1_s2=is_w1_s2,
         )
         y = _run_prefill_w2(h, idx_sorted, te, tms, tml, max_t).reshape(n_routes, 1, in_dim)
 
     if weighted_sum and scores is not None and routed_norm_weight is not None:
-        if moe_weighted_sum_rms_norm_fn is not None:
+        if moe_weighted_sum_rms_norm_fn is not None and routed_norm_out_dtype is None:
             return moe_weighted_sum_rms_norm_fn(
                 y, scores, routed_norm_weight, routed_norm_eps, inv_order=inv_order
             )
         return moe_weighted_sum_rms_norm_sorted(
-            y, inv_order, scores, routed_norm_weight, routed_norm_eps
+            y,
+            inv_order,
+            scores,
+            routed_norm_weight,
+            routed_norm_eps,
+            out_dtype=routed_norm_out_dtype,
         )
 
     if (
@@ -11259,21 +13103,66 @@ _W18_SPARSE_CFG_MAP: dict[str, tuple[int, int, bool, int, int, str]] = {
 }
 
 
-def _resolve_sparse_w2_cfg(preset: str, n_tok: int) -> tuple[int, int, bool, int, int, str]:
-    """Resolve W17/W18 sparse-W2 decode preset -> `(w1_s_sg, w1_gmax, w1_par2, w2_cols, w2_ks, w2_mode)`.
+# Wave 20 (W20-1 / #355): Wave-aligned `k_split` + 2-pass `red` for 32-core M1 Max!
+# preset -> (w1_s_sg, w1_gmax, w1_par2, w2_cols, w2_k_split, w2_mode, w2_two_pass_red)
+# Fixes the M=3 64-TG wave cliff (`c8k8` 90>64 -> 2 waves -> 1.90ms) via `c8k6/c8k6_2p` (`90<=96`, 1 wave!)
+# and `M=4` (`c8k4`: `120<=128`), `M=5` (`c8k3`/`c8k5`), `M=1` (`c8k10`/`c8k12` 2-pass).
+_W20_SPARSE_CFG_MAP: dict[str, tuple[int, int, bool, int, int, str, bool]] = {
+    "u4_g32_w20_sparse_c8k3_zl2":      (4, 0, False, 8,  3, "zlsu_u2", False),
+    "u4_g32_w20_sparse_c8k4_zl2":      (4, 0, False, 8,  4, "zlsu_u2", False),
+    "u4_g32_w20_sparse_c8k5_zl2":      (4, 0, False, 8,  5, "zlsu_u2", False),
+    "u4_g32_w20_sparse_c8k6_zl2":      (4, 0, False, 8,  6, "zlsu_u2", False),
+    "u4_g32_w20_sparse_c8k6_2p_zl2":   (4, 0, False, 8,  6, "zlsu_u2", True),
+    "u4_g32_w20_sparse_c8k8_2p_zl2":   (4, 0, False, 8,  8, "zlsu_u2", True),
+    "u4_g32_w20_sparse_c8k10_zl2":     (4, 0, False, 8, 10, "zlsu_u2", True),
+    "u4_g32_w20_sparse_c8k12_zl2":     (4, 0, False, 8, 12, "zlsu_u2", True),
+    # Paired with lean W18 w1_u8mask shared-expert dedup (g2 / g3):
+    "u4_g32_w20_w1g2_c8k6_zl2":        (4, 2, False, 8,  6, "zlsu_u2", False),
+    "u4_g32_w20_w1g2_c8k6_2p_zl2":     (4, 2, False, 8,  6, "zlsu_u2", True),
+    "u4_g32_w20_w1g2_c8k4_zl2":        (4, 2, False, 8,  4, "zlsu_u2", False),
+    "u4_g32_w20_w1g3_c8k6_zl2":        (4, 3, False, 8,  6, "zlsu_u2", False),
+    "u4_g32_w20_w1g3_c8k6_2p_zl2":     (4, 3, False, 8,  6, "zlsu_u2", True),
+    "u4_g32_w20_w1g3_c8k4_zl2":        (4, 3, False, 8,  4, "zlsu_u2", False),
+    # Wave 21 (W21-W1-S2-PACK / #374): optional 1.5 KiB x_sh broadcast w1_u8mask presets for G13 A/B
+    "u4_g32_w21_sparse_c8k8_xsh":      (4, 0, False, 8,  8, "zlsu_u2", False),
+    "u4_g32_w21_sparse_c8k8_s8_xsh":   (8, 0, False, 8,  8, "zlsu_u2", False),
+    "u4_g32_w21_sparse_c8k6_xsh":      (4, 0, False, 8,  6, "zlsu_u2", False),
+    "u4_g32_w21_sparse_c8k6_s8_xsh":   (8, 0, False, 8,  6, "zlsu_u2", False),
+}
+
+
+def _resolve_sparse_w2_cfg(preset: str, n_tok: int) -> tuple[int, int, bool, int, int, str, bool]:
+    """Resolve W17/W18/W20 sparse-W2 decode preset -> `(w1_s_sg, w1_gmax, w1_par2, w2_cols, w2_ks, w2_mode, w2_2p)`.
 
     Automatically clamps `w2_ks <= max_w2_sparse_k_split()` (`16` on Apple7/8 `g13`/`g14` where
     `k_split=32 -> 1024T` exceeds `maxTotalThreadsPerThreadgroup=896`, #343).
     """
     max_ks = max_w2_sparse_k_split()
+    if preset == "u4_g32_w20_sparse_auto":
+        # Real M1 Max G13 Part A single-pass wave-aligned winners (`#361/#362`):
+        # M=1 (30 TGs): c8k6 (1.49x!); M=2 (60 <= 64): c8k8 (1 wave);
+        # M=3 (90 <= 96): c8k6 single-pass (1.77x u8 / 1.83x s4, -2.01..-2.09ms/28L!);
+        # M=4 (120 <= 128): c8k8 (2 full waves, 2.69ms!); M>=5 (150 <= 192): c8k5 (2 waves, 3.00ms!).
+        if n_tok <= 1:
+            return (4, 0, False, 8, 6, "zlsu_u2", False)
+        if n_tok == 2:
+            return (4, 0, False, 8, 8, "zlsu_u2", False)
+        if n_tok == 3:
+            return (4, 0, False, 8, 6, "zlsu_u2", False)
+        if n_tok == 4:
+            return (4, 0, False, 8, 8, "zlsu_u2", False)
+        return (4, 0, False, 8, 5, "zlsu_u2", False)
+    if preset in _W20_SPARSE_CFG_MAP:
+        w1_s, w1_gm, w1_p2, w2_c, w2_ks, w2_m, w2_2p = _W20_SPARSE_CFG_MAP[preset]
+        return (w1_s, w1_gm, w1_p2, w2_c, min(w2_ks, max_ks), w2_m, w2_2p)
     if preset == "u4_g32_w18_sparse_auto":
         # Upgraded 15-op packed half2 `c8k8_zl2` swept M=2..5 on real M1 Max G13 (#343).
-        return (4, 0, False, 8, 8, "zlsu_u2")
+        return (4, 0, False, 8, 8, "zlsu_u2", False)
     if preset in _W18_SPARSE_CFG_MAP:
         w1_s, w1_gm, w1_p2, w2_c, w2_ks, w2_m = _W18_SPARSE_CFG_MAP[preset]
-        return (w1_s, w1_gm, w1_p2, w2_c, min(w2_ks, max_ks), w2_m)
+        return (w1_s, w1_gm, w1_p2, w2_c, min(w2_ks, max_ks), w2_m, False)
     w1_s, w2_c, w2_ks, w2_m = _W17_SPARSE_CFG_MAP.get(preset, (4, 8, 8, "zlsu_u2"))
-    return (w1_s, 0, False, w2_c, min(w2_ks, max_ks), w2_m)
+    return (w1_s, 0, False, w2_c, min(w2_ks, max_ks), w2_m, False)
 
 
 _W10_KSPLIT_MAP: dict[str, tuple[int, int, int]] = {
@@ -11312,12 +13201,14 @@ def mxfp4_switch_mlp_decode_static(
     routed_norm_weight: mx.array | None = None,
     routed_norm_eps: float = 1e-5,
     moe_weighted_sum_rms_norm_fn: Any | None = None,
+    routed_norm_out_dtype: mx.Dtype | None = None,
 ) -> mx.array:
-    """Wave 14/15/16/17/18 zero-overhead `mx.compile`-safe static decode wrapper (`M=1..6`).
+    """Wave 14/15/16/17/18/20 zero-overhead `mx.compile`-safe static decode wrapper (`M=1..6`).
 
     Zero `os.environ` lookups, zero `nn.Module.__getattr__` raises, zero dynamic `mx.array(...)`
-    allocations, zero Python branching on tensor values! Supports C14-C19 G13 decode champions
-    and all Wave 17/18 sparse-W2 + lean `w1_u8mask` grouped dedup presets directly inside `mx.compile`.
+    allocations, zero Python branching on tensor values! Supports C14-C21 G13 decode champions,
+    Wave 17/18/20 wave-aligned sparse-W2 (`u4_g32_w20_sparse_auto`), lossless 4-bit `s_col4`
+    scales, and optional `routed_norm_out_dtype=mx.float16` (`W20-ROU-UP-F16`) directly inside `mx.compile`.
     """
     w1_ok, w2_ok, in_dim, hid_dim, _w1, w2, w1_w, w1_s, w2_w, w2_s, cs_arr = _get_mxfp4_sw_info(sw)
     if not (w1_ok and w2_ok and _METAL_AVAILABLE and mx.default_device() == _GPU_DEV):
@@ -11335,6 +13226,7 @@ def mxfp4_switch_mlp_decode_static(
             routed_norm_weight=routed_norm_weight,
             routed_norm_eps=routed_norm_eps,
             moe_weighted_sum_rms_norm_fn=moe_weighted_sum_rms_norm_fn,
+            routed_norm_out_dtype=routed_norm_out_dtype,
         )
     idx_shape = indices.shape
     top_k = idx_shape[-1]
@@ -11348,9 +13240,19 @@ def mxfp4_switch_mlp_decode_static(
     tpl_w2 = _tpl_nk(in_dim, hid_dim)
     out_shape = (*idx_shape, in_dim)
     is_w2_col = _is_w2_col_major(sw)
+    use_w1_s2 = bool(_is_w1_scales_s2(sw) and w1_s.dtype == mx.uint32)
+    if (not is_w2_col) and use_w1_s2:
+        w1_s = unpack_w1_scales_s2(w1_s, in_dim // 32)
+        use_w1_s2 = False
 
     if is_w2_col:
-        w1_s_sg, w1_gmax, w1_par2, w2_cols, w2_ks, w2_mode = _resolve_sparse_w2_cfg(preset, n_tok)
+        w1_s_sg, w1_gmax, w1_par2, w2_cols, w2_ks, w2_mode, w2_2p = _resolve_sparse_w2_cfg(preset, n_tok)
+        w1_use_xsh = bool(preset.endswith("_xsh") and in_dim <= 768)
+        w2_s_base = _get_w2_scales_base(sw)
+        use_w2_pk = bool(w2_s_base is not None and w2_s.dtype == mx.uint32)
+        use_w2_s2 = bool(use_w2_pk and w2_s.shape[2] == (in_dim // 16))
+        use_w2_s4 = bool(use_w2_pk and not use_w2_s2)
+        use_w2_s4_fast = bool(use_w2_s4 and _get_w2_scales_s4_fast(sw))
         eff_perm = (
             (
                 perm_slots
@@ -11365,9 +13267,10 @@ def mxfp4_switch_mlp_decode_static(
             x_w1 = mx.contiguous(x_half.reshape(n_tok, in_dim))
         else:
             x_w1 = x_flat if x_flat.dtype == mx.float16 else x_flat.astype(mx.float16)
-        r1 = 8 * w1_s_sg
-        gx1 = ((hid_dim + r1 - 1) // r1) * (w1_s_sg * 32)
         if w1_gmax > 0 and n_tok > 1:
+            w1_grp_sg = min(w1_s_sg, 4)
+            r1 = 8 * w1_grp_sg
+            gx1 = ((hid_dim + r1 - 1) // r1) * (w1_grp_sg * 32)
             gm_ok = (
                 grp_meta is not None
                 and grp_meta.shape == (total, 4)
@@ -11375,21 +13278,23 @@ def mxfp4_switch_mlp_decode_static(
                 and (grp_meta_max is None or grp_meta_max <= w1_gmax)
             )
             eff_gm = grp_meta if gm_ok else moe_build_slot_groups(indices, group_max=w1_gmax, _inds_flat=inds_flat)
-            h, nz_u8 = _get_mxfp4_w1_u8mask_grp_w18_kernel(w1_s_sg, w1_gmax, w1_par2)(
+            h, nz_u8 = _get_mxfp4_w1_u8mask_grp_w18_kernel(w1_grp_sg, w1_gmax, w1_par2, use_w1_s2)(
                 inputs=[x_w1, w1_w, w1_s, eff_gm, cs_arr, tk_arr],
                 template=tpl_w1,
                 grid=(gx1, total, 1),
-                threadgroup=(w1_s_sg * 32, 1, 1),
+                threadgroup=(w1_grp_sg * 32, 1, 1),
                 output_shapes=[(total, hid_dim), (total, hid_dim // 8)],
                 output_dtypes=[mx.float16, mx.uint8],
             )
         else:
+            r1 = 8 * w1_s_sg
+            gx1 = ((hid_dim + r1 - 1) // r1) * (w1_s_sg * 32)
             in1 = (
                 [x_w1, w1_w, w1_s, inds_flat, eff_perm, cs_arr, tk_arr]
                 if use_pm
                 else [x_w1, w1_w, w1_s, inds_flat, cs_arr, tk_arr]
             )
-            h, nz_u8 = _get_mxfp4_w1_u8mask_w17_kernel(w1_s_sg, use_pm)(
+            h, nz_u8 = _get_mxfp4_w1_u8mask_w17_kernel(w1_s_sg, use_pm, use_w1_s2, w1_use_xsh)(
                 inputs=in1,
                 template=tpl_w1,
                 grid=(gx1, total, 1),
@@ -11399,12 +13304,15 @@ def mxfp4_switch_mlp_decode_static(
             )
         n_blk = 32 * w2_cols
         gx2 = ((in_dim + n_blk - 1) // n_blk) * (w2_ks * 32)
-        in2 = (
-            [h, nz_u8, w2_w, w2_s, inds_flat, eff_perm]
-            if use_pm
-            else [h, nz_u8, w2_w, w2_s, inds_flat]
-        )
-        (y,) = _get_mxfp4_w2_col_sparse_w17_kernel(w2_cols, w2_ks, use_pm, w2_mode)(
+        in2 = [h, nz_u8, w2_w, w2_s]
+        if use_w2_pk:
+            in2.append(w2_s_base)
+        in2.append(inds_flat)
+        if use_pm:
+            in2.append(eff_perm)
+        (y,) = _get_mxfp4_w2_col_sparse_w17_kernel(
+            w2_cols, w2_ks, use_pm, w2_mode, w2_2p, use_w2_s4, use_w2_s4_fast, use_w2_s2
+        )(
             inputs=in2,
             template=tpl_w2,
             grid=(gx2, total, 1),
@@ -11532,10 +13440,10 @@ def mxfp4_switch_mlp_decode_static(
                 output_shapes=[out_shape],
                 output_dtypes=[mx.bfloat16],
             )
-    elif preset.startswith("u4_g32_w15_") or preset.startswith("u4_g32_w17_") or preset.startswith("u4_g32_w18_"):
+    elif preset.startswith("u4_g32_w15_") or preset.startswith("u4_g32_w17_") or preset.startswith("u4_g32_w18_") or preset.startswith("u4_g32_w20_"):
         if preset == "u4_g32_w15_auto":
             eff_w15 = "u4_g32_w15_r1_perm_allhalf" if n_tok == 1 else "u4_g32_w15_perm_allhalf"
-        elif preset.startswith("u4_g32_w17_") or preset.startswith("u4_g32_w18_"):
+        elif preset.startswith("u4_g32_w17_") or preset.startswith("u4_g32_w18_") or preset.startswith("u4_g32_w20_"):
             # Clean fallback when sparse preset is requested on a non-repacked row-major layer.
             eff_w15 = "u4_g32_w15_perm_allhalf_s2"
         else:
@@ -11647,6 +13555,14 @@ def mxfp4_switch_mlp_decode_static(
 
     if weighted_sum and scores is not None:
         if routed_norm_weight is not None:
+            if routed_norm_out_dtype is not None:
+                return moe_weighted_sum_rms_norm_decode(
+                    y,
+                    scores,
+                    routed_norm_weight,
+                    routed_norm_eps,
+                    out_dtype=routed_norm_out_dtype,
+                )
             if moe_weighted_sum_rms_norm_fn is not None:
                 return moe_weighted_sum_rms_norm_fn(y, scores, routed_norm_weight, routed_norm_eps)
             out = mx.sum(y * scores[..., None].astype(y.dtype), axis=-2)
@@ -11664,6 +13580,7 @@ def make_compiled_mxfp4_switch_mlp_decode(
     routed_norm_weight: mx.array | None = None,
     routed_norm_eps: float = 1e-5,
     moe_weighted_sum_rms_norm_fn: Any | None = None,
+    routed_norm_out_dtype: mx.Dtype | None = None,
 ) -> Any:
     """Return an `mx.compile`-wrapped static decode callable `(x, indices, scores[, perm_slots, x_half, grp_meta])`."""
     def _fn(
@@ -11688,6 +13605,7 @@ def make_compiled_mxfp4_switch_mlp_decode(
             routed_norm_weight=routed_norm_weight,
             routed_norm_eps=routed_norm_eps,
             moe_weighted_sum_rms_norm_fn=moe_weighted_sum_rms_norm_fn,
+            routed_norm_out_dtype=routed_norm_out_dtype,
         )
 
     return mx.compile(_fn)
@@ -11726,6 +13644,7 @@ def mxfp4_switch_mlp_forward(
     routed_norm_weight: mx.array | None = None,
     routed_norm_eps: float = 1e-5,
     moe_weighted_sum_rms_norm_fn: Any | None = None,
+    routed_norm_out_dtype: mx.Dtype | None = None,
 ) -> mx.array:
     """Drop-in non-NAX MXFP4 SwitchClampedReLU2MLP forward (unwraps offload cleanly).
 
@@ -11772,7 +13691,9 @@ def mxfp4_switch_mlp_forward(
     is_w15_w16_mode = is_w2_col_mod or (
         is_u4_g32_mode
         and (
-            use_dedup.startswith("u4_g32_w18_")
+            use_dedup.startswith("u4_g32_w21_")
+            or use_dedup.startswith("u4_g32_w20_")
+            or use_dedup.startswith("u4_g32_w18_")
             or use_dedup.startswith("u4_g32_w17_")
             or use_dedup.startswith("u4_g32_w16_")
             or use_dedup.startswith("u4_g32_w15_")
@@ -11817,6 +13738,10 @@ def mxfp4_switch_mlp_forward(
     if fast_eligible:
         use_fast_wsum = False
         already_reduced = False
+        use_w1_s2 = bool(_is_w1_scales_s2(sw) and w1_s.dtype == mx.uint32)
+        if (not (is_w2_col_mod and w2_ok)) and use_w1_s2:
+            w1_s = unpack_w1_scales_s2(w1_s, in_dim // 32)
+            use_w1_s2 = False
         if not is_modern_w:
             if use_lut_w2 is None:
                 use_lut_w2 = _default_use_lut_w2()
@@ -11838,9 +13763,15 @@ def mxfp4_switch_mlp_forward(
             inds_flat = mx.contiguous(inds_u32.reshape(total))
             if is_w2_col_mod and w2_ok:
                 preset_key = use_dedup if isinstance(use_dedup, str) else "u4_g32_w17_sparse_c8k8_zl2"
-                w1_s_sg, w1_gmax, w1_par2, w2_cols, w2_ks, w2_mode = _resolve_sparse_w2_cfg(
+                w1_s_sg, w1_gmax, w1_par2, w2_cols, w2_ks, w2_mode, w2_2p = _resolve_sparse_w2_cfg(
                     preset_key, n_tok
                 )
+                w1_use_xsh = bool(preset_key.endswith("_xsh") and in_dim <= 768)
+                w2_s_base = _get_w2_scales_base(sw)
+                use_w2_pk = bool(w2_s_base is not None and w2_s.dtype == mx.uint32)
+                use_w2_s2 = bool(use_w2_pk and w2_s.shape[2] == (in_dim // 16))
+                use_w2_s4 = bool(use_w2_pk and not use_w2_s2)
+                use_w2_s4_fast = bool(use_w2_s4 and _get_w2_scales_s4_fast(sw))
                 eff_perm = (
                     (
                         perm_slots
@@ -11857,9 +13788,10 @@ def mxfp4_switch_mlp_forward(
                     x_w1 = mx.contiguous(x.reshape(n_tok, in_dim))
                 else:
                     x_w1 = mx.contiguous(x.reshape(n_tok, in_dim)).astype(mx.float16)
-                r1 = 8 * w1_s_sg
-                gx1 = ((hid_dim + r1 - 1) // r1) * (w1_s_sg * 32)
                 if w1_gmax > 0 and n_tok > 1:
+                    w1_grp_sg = min(w1_s_sg, 4)
+                    r1 = 8 * w1_grp_sg
+                    gx1 = ((hid_dim + r1 - 1) // r1) * (w1_grp_sg * 32)
                     gm_ok = (
                         grp_meta is not None
                         and grp_meta.shape == (total, 4)
@@ -11867,21 +13799,23 @@ def mxfp4_switch_mlp_forward(
                         and (grp_meta_max is None or grp_meta_max <= w1_gmax)
                     )
                     eff_gm = grp_meta if gm_ok else moe_build_slot_groups(indices, group_max=w1_gmax, _inds_flat=inds_flat)
-                    h_2d, nz_u8 = _get_mxfp4_w1_u8mask_grp_w18_kernel(w1_s_sg, w1_gmax, w1_par2)(
+                    h_2d, nz_u8 = _get_mxfp4_w1_u8mask_grp_w18_kernel(w1_grp_sg, w1_gmax, w1_par2, use_w1_s2)(
                         inputs=[x_w1, w1_w, w1_s, eff_gm, cs_arr, _u32_scalar(top_k)],
                         template=_tpl_nk(hid_dim, in_dim),
                         grid=(gx1, total, 1),
-                        threadgroup=(w1_s_sg * 32, 1, 1),
+                        threadgroup=(w1_grp_sg * 32, 1, 1),
                         output_shapes=[(total, hid_dim), (total, hid_dim // 8)],
                         output_dtypes=[mx.float16, mx.uint8],
                     )
                 else:
+                    r1 = 8 * w1_s_sg
+                    gx1 = ((hid_dim + r1 - 1) // r1) * (w1_s_sg * 32)
                     in1 = (
                         [x_w1, w1_w, w1_s, inds_flat, eff_perm, cs_arr, _u32_scalar(top_k)]
                         if use_pm
                         else [x_w1, w1_w, w1_s, inds_flat, cs_arr, _u32_scalar(top_k)]
                     )
-                    h_2d, nz_u8 = _get_mxfp4_w1_u8mask_w17_kernel(w1_s_sg, use_pm)(
+                    h_2d, nz_u8 = _get_mxfp4_w1_u8mask_w17_kernel(w1_s_sg, use_pm, use_w1_s2, w1_use_xsh)(
                         inputs=in1,
                         template=_tpl_nk(hid_dim, in_dim),
                         grid=(gx1, total, 1),
@@ -11891,12 +13825,15 @@ def mxfp4_switch_mlp_forward(
                     )
                 n_blk = 32 * w2_cols
                 gx2 = ((in_dim + n_blk - 1) // n_blk) * (w2_ks * 32)
-                in2 = (
-                    [h_2d, nz_u8, w2_w, w2_s, inds_flat, eff_perm]
-                    if use_pm
-                    else [h_2d, nz_u8, w2_w, w2_s, inds_flat]
-                )
-                (y,) = _get_mxfp4_w2_col_sparse_w17_kernel(w2_cols, w2_ks, use_pm, w2_mode)(
+                in2 = [h_2d, nz_u8, w2_w, w2_s]
+                if use_w2_pk:
+                    in2.append(w2_s_base)
+                in2.append(inds_flat)
+                if use_pm:
+                    in2.append(eff_perm)
+                (y,) = _get_mxfp4_w2_col_sparse_w17_kernel(
+                    w2_cols, w2_ks, use_pm, w2_mode, w2_2p, use_w2_s4, use_w2_s4_fast, use_w2_s2
+                )(
                     inputs=in2,
                     template=_tpl_nk(in_dim, hid_dim),
                     grid=(gx2, total, 1),
@@ -12009,10 +13946,10 @@ def mxfp4_switch_mlp_forward(
                         )
                     else:
                         y = w2(h_2d.reshape(*idx_shape, 1, hid_dim), indices, sorted_indices=False).squeeze(-2)
-            elif use_dedup.startswith("u4_g32_w15_") or use_dedup.startswith("u4_g32_w17_") or use_dedup.startswith("u4_g32_w18_"):
+            elif use_dedup.startswith("u4_g32_w15_") or use_dedup.startswith("u4_g32_w17_") or use_dedup.startswith("u4_g32_w18_") or use_dedup.startswith("u4_g32_w20_"):
                 if use_dedup == "u4_g32_w15_auto":
                     eff_w15 = "u4_g32_w15_r1_perm_allhalf" if n_tok == 1 else "u4_g32_w15_perm_allhalf_16ls2"
-                elif use_dedup.startswith("u4_g32_w17_") or use_dedup.startswith("u4_g32_w18_"):
+                elif use_dedup.startswith("u4_g32_w17_") or use_dedup.startswith("u4_g32_w18_") or use_dedup.startswith("u4_g32_w20_"):
                     eff_w15 = "u4_g32_w15_perm_allhalf_s2"
                 else:
                     eff_w15 = use_dedup
@@ -12279,7 +14216,7 @@ def mxfp4_switch_mlp_forward(
                         y = mxfp4_fused_w1_w2_p1_nosort(
                             x,
                             w1.weight,
-                            w1.scales,
+                            w1_s,
                             w2.weight,
                             w2.scales,
                             indices,
@@ -12291,7 +14228,7 @@ def mxfp4_switch_mlp_forward(
                         h = mxfp4_relu2_u4_g32_batch(
                             x,
                             w1.weight,
-                            w1.scales,
+                            w1_s,
                             indices,
                             sw.clamp_scale,
                             lanes_per_row=8,
@@ -12312,7 +14249,7 @@ def mxfp4_switch_mlp_forward(
                         y_part = mxfp4_fused_w1_w2_p2_nosort(
                             x,
                             w1.weight,
-                            w1.scales,
+                            w1_s,
                             w2.weight,
                             w2.scales,
                             indices,
@@ -12333,7 +14270,7 @@ def mxfp4_switch_mlp_forward(
                         h = mxfp4_relu2_u4_g32_batch(
                             x,
                             w1.weight,
-                            w1.scales,
+                            w1_s,
                             indices,
                             sw.clamp_scale,
                             lanes_per_row=8,
@@ -12359,7 +14296,7 @@ def mxfp4_switch_mlp_forward(
                         h = mxfp4_relu2_u4_g32_r2_batch(
                             x,
                             w1.weight,
-                            w1.scales,
+                            w1_s,
                             indices,
                             sw.clamp_scale,
                             lanes_per_row=8,
@@ -12370,7 +14307,7 @@ def mxfp4_switch_mlp_forward(
                         h = mxfp4_relu2_u4_g32_batch(
                             x,
                             w1.weight,
-                            w1.scales,
+                            w1_s,
                             indices,
                             sw.clamp_scale,
                             lanes_per_row=8,
@@ -12407,7 +14344,7 @@ def mxfp4_switch_mlp_forward(
                             h = mxfp4_relu2_u4_g32_r2_batch(
                                 x,
                                 w1.weight,
-                                w1.scales,
+                                w1_s,
                                 indices,
                                 sw.clamp_scale,
                                 lanes_per_row=8,
@@ -12418,7 +14355,7 @@ def mxfp4_switch_mlp_forward(
                             h = mxfp4_relu2_u4_g32_t1(
                                 x,
                                 w1.weight,
-                                w1.scales,
+                                w1_s,
                                 indices,
                                 sw.clamp_scale,
                                 lanes_per_row=8,
@@ -12451,7 +14388,7 @@ def mxfp4_switch_mlp_forward(
                             h = mxfp4_relu2_u4_g32_r2_g2(
                                 x,
                                 w1.weight,
-                                w1.scales,
+                                w1_s,
                                 ue,
                                 uc,
                                 us,
@@ -12465,7 +14402,7 @@ def mxfp4_switch_mlp_forward(
                             h = mxfp4_relu2_u4_g32_dedup(
                                 x,
                                 w1.weight,
-                                w1.scales,
+                                w1_s,
                                 ue,
                                 uc,
                                 us,
@@ -12642,7 +14579,7 @@ def mxfp4_switch_mlp_forward(
                 h = mxfp4_relu2_u4_g32_t1(
                     x,
                     w1.weight,
-                    w1.scales,
+                    w1_s,
                     indices,
                     sw.clamp_scale,
                     lanes_per_row=8,
@@ -12684,7 +14621,7 @@ def mxfp4_switch_mlp_forward(
                 h = mxfp4_relu2_u4_g32_batch(
                     x,
                     w1.weight,
-                    w1.scales,
+                    w1_s,
                     indices,
                     sw.clamp_scale,
                     lanes_per_row=8,
@@ -12738,7 +14675,7 @@ def mxfp4_switch_mlp_forward(
                 h = mxfp4_relu2_u4_g32_dedup(
                     x,
                     w1.weight,
-                    w1.scales,
+                    w1_s,
                     ue,
                     uc,
                     us,
@@ -12800,7 +14737,7 @@ def mxfp4_switch_mlp_forward(
                 h = mxfp4_relu2_lut_t1(
                     x,
                     w1.weight,
-                    w1.scales,
+                    w1_s,
                     indices,
                     sw.clamp_scale,
                     rows_per_sg=2,
@@ -12826,7 +14763,7 @@ def mxfp4_switch_mlp_forward(
                 h = mxfp4_relu2_lut_dedup4_lean(
                     x,
                     w1.weight,
-                    w1.scales,
+                    w1_s,
                     ue,
                     uc,
                     us,
@@ -12863,7 +14800,7 @@ def mxfp4_switch_mlp_forward(
                 == (w2.weight.shape[0], x.shape[-1], w1.weight.shape[1] // 32)
             )
             if n_tok <= 2:
-                h = mxfp4_relu2_ungated(x, w1.weight, w1.scales, indices, sw.clamp_scale)
+                h = mxfp4_relu2_ungated(x, w1.weight, w1_s, indices, sw.clamp_scale)
                 if use_dedup == "m1max_auto_lean_w2" and w2_ok:
                     y = mxfp4_down_lut_t1_lean(
                         h,
@@ -12883,7 +14820,7 @@ def mxfp4_switch_mlp_forward(
                 h = mxfp4_relu2_lut_dedup4_lean(
                     x,
                     w1.weight,
-                    w1.scales,
+                    w1_s,
                     ue,
                     uc,
                     us,
@@ -12915,7 +14852,7 @@ def mxfp4_switch_mlp_forward(
             h = mxfp4_relu2_lut_t1(
                 x,
                 w1.weight,
-                w1.scales,
+                w1_s,
                 indices,
                 sw.clamp_scale,
                 rows_per_sg=w1_rows_per_sg,
@@ -12948,7 +14885,7 @@ def mxfp4_switch_mlp_forward(
             h = mxfp4_relu2_lut_dedup4_lean(
                 x,
                 w1.weight,
-                w1.scales,
+                w1_s,
                 ue,
                 uc,
                 us,
@@ -12981,7 +14918,7 @@ def mxfp4_switch_mlp_forward(
             h = mxfp4_relu2_lut_dedup(
                 x,
                 w1.weight,
-                w1.scales,
+                w1_s,
                 ue,
                 um,
                 us,
@@ -13006,13 +14943,17 @@ def mxfp4_switch_mlp_forward(
                 y = w2(h, indices, sorted_indices=False).squeeze(-2)
         else:
             # Ungated 0f078584 per-slot path (for clean A/B comparison).
-            h = mxfp4_relu2_ungated(x, w1.weight, w1.scales, indices, sw.clamp_scale)
+            h = mxfp4_relu2_ungated(x, w1.weight, w1_s, indices, sw.clamp_scale)
             y = w2(h, indices, sorted_indices=False).squeeze(-2)
 
         if already_reduced:
             pass
         elif weighted_sum and scores is not None:
-            if routed_norm_weight is not None and moe_weighted_sum_rms_norm_fn is not None:
+            if routed_norm_weight is not None and routed_norm_out_dtype is not None:
+                out = moe_weighted_sum_rms_norm_decode(
+                    y, scores, routed_norm_weight, routed_norm_eps, out_dtype=routed_norm_out_dtype
+                )
+            elif routed_norm_weight is not None and moe_weighted_sum_rms_norm_fn is not None:
                 out = moe_weighted_sum_rms_norm_fn(
                     y, scores, routed_norm_weight, routed_norm_eps
                 )
@@ -13062,6 +15003,7 @@ def mxfp4_switch_mlp_forward(
             routed_norm_weight=routed_norm_weight,
             routed_norm_eps=routed_norm_eps,
             moe_weighted_sum_rms_norm_fn=moe_weighted_sum_rms_norm_fn,
+            routed_norm_out_dtype=routed_norm_out_dtype,
         )
     else:
         stk_chunk = (
@@ -13080,6 +15022,8 @@ def mxfp4_switch_mlp_forward(
         )
         if weighted_sum and scores is not None and routed_norm_weight is not None:
             out = mx.fast.rms_norm(out, routed_norm_weight, routed_norm_eps)
+            if routed_norm_out_dtype is not None and out.dtype != routed_norm_out_dtype:
+                out = out.astype(routed_norm_out_dtype)
     if slots is not None:
         mx.async_eval(out)
         mark = getattr(slots, "mark_gpu_use", None)

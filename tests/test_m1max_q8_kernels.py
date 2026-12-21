@@ -13,7 +13,7 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
-import omlx.patches.mistral_large5._m1max_q8_kernels as Q
+from omlx.patches.mistral_large5 import _m1max_q8_kernels as Q
 
 
 def _make_q8_linear(k_in: int, n_out: int, *, seed: int, scale: float | None = None, bias: bool = False) -> nn.QuantizedLinear:
@@ -619,7 +619,7 @@ def test_quantize_trunk_q8_affine_exclusions_and_lm_head_toggle():
     assert type(m3.model.layers[0].self_attn.w_decay_beta) is nn.Linear
     assert type(m3.model.layers[1].mlp.gate) is nn.Linear
 
-    # 4. `skinny_q8_linear_fn(x, linear)` hook matches _m1max_gdp_kernels / _m1max_dsa_kernels signature!
+    # 4. `skinny_q8_linear_fn(x, linear)` hook matches kernel-gdp / kernel-dsa signature!
     x_hook = mx.random.normal((1, 4, 128)).astype(mx.bfloat16)
     wqg = m3.model.layers[0].self_attn.wqkv_gate
     y_hook = Q.skinny_q8_linear_fn(x_hook, wqg)
@@ -781,7 +781,7 @@ def test_c8_1_per_m_u8x16_trunk_and_fusions_parity_unaligned_and_invariance(vari
     ref_a = y_g + res
     mx.eval(y_g, y_g0, y_c, y_a, ref_bf, ref_c, ref_a)
 
-    assert _err_metrics(y_g, ref_bf)[0] < 3e-3, f"{variant} L={lanes} M={M} exceeded M1 Max BF16 tol"
+    assert _max_bf16_ulp(y_g, ref_bf) <= 1, f"{variant} L={lanes} M={M} exceeded 1 BF16 ULP"
     assert _is_bit_equal(y_g[:, :1, :], y_g0), f"{variant} L={lanes} M={M} violated 0-ULP batch invariance"
     assert _is_bit_equal(y_c, ref_c), f"{variant} L={lanes} M={M} crelu2 not 0-ULP exact"
     assert _is_bit_equal(y_a, ref_a), f"{variant} L={lanes} M={M} add not 0-ULP exact"
@@ -796,7 +796,7 @@ def test_c8_1_per_m_u8x16_trunk_and_fusions_parity_unaligned_and_invariance(vari
     )
     y_off_ref = (x_off.astype(mx.float32) @ _dequant_fp32(w_big)[1:, :].T).astype(mx.bfloat16)
     mx.eval(y_off, y_off_ref)
-    assert _err_metrics(y_off, y_off_ref)[0] < 3e-3
+    assert _max_bf16_ulp(y_off, y_off_ref) <= 2 and _err_metrics(y_off, y_off_ref)[0] < 1e-3
 
 
 def test_c8_1_g13_trunk_q8_linear_routing_prefill_and_compile():
@@ -1342,7 +1342,7 @@ def test_w10_d3_head_all_variants_m1_to_m8_parity_and_invariance(variant, M):
     if variant in ("tgx_hw", "mma_h16"):
         assert max_abs < 1.5e-2 and rel < 3e-3, f"{variant} M={M}: abs={max_abs:.2e}, rel={rel:.2e}"
         assert bool(mx.all(mx.argmax(out, axis=-1) == mx.argmax(ref, axis=-1)).item())
-    elif variant in ("r4_hpre", "r2_hpre", "m8n32_k128", "r4_hpre_sp", "m1_r4_pf", "m1_r4_qh16c", "m1_r4_qh16c_s4", "m1_r4_qh16c_h2", "m1_r2_qh16c", "m1_v8_r4_qh16c", "m1_v8_r2_qh16c", *Q.W18_HEAD_VARIANTS):
+    elif variant in ("r4_hpre", "r2_hpre", "m8n32_k128", "r4_hpre_sp", "m1_r4_pf", "m1_r4_qh16c", "m1_r4_qh16c_s4", "m1_r4_qh16c_h2", "m1_r2_qh16c", "m1_v8_r4_qh16c", "m1_v8_r2_qh16c", *Q.W18_HEAD_VARIANTS, "p16_r2_u4h4", "p16_r2_hacc"):
         assert max_abs < 3e-3 and rel < 1e-3, f"{variant} M={M}: abs={max_abs:.2e}, rel={rel:.2e}"
         assert bool(mx.all(mx.argmax(out, axis=-1) == mx.argmax(ref, axis=-1)).item())
     else:
@@ -1372,7 +1372,7 @@ def test_w10_d3_head_odd_n_small_k_dtypes_and_chunked_m(variant):
             mx.eval(out, ref)
             assert out.shape == (m_rows, n_out) and out.dtype == mx.float32
             max_abs, _ = _err_metrics(out, ref)
-            tol = 1.5e-2 if variant in ("tgx_hw", "mma_h16") else (3e-3 if variant in ("r4_hpre", "r2_hpre", "m8n32_k128", "r4_hpre_sp", "m1_r4_pf", "m1_r4_qh16c", "m1_r4_qh16c_s4", "m1_r4_qh16c_h2", "m1_r2_qh16c", "m1_v8_r4_qh16c", "m1_v8_r2_qh16c", *Q.W18_HEAD_VARIANTS) else 2e-4)
+            tol = 1.5e-2 if variant in ("tgx_hw", "mma_h16") else (3e-3 if variant in ("r4_hpre", "r2_hpre", "m8n32_k128", "r4_hpre_sp", "m1_r4_pf", "m1_r4_qh16c", "m1_r4_qh16c_s4", "m1_r4_qh16c_h2", "m1_r2_qh16c", "m1_v8_r4_qh16c", "m1_v8_r2_qh16c", *Q.W18_HEAD_VARIANTS, "p16_r2_u4h4", "p16_r2_hacc") else 2e-4)
             assert max_abs < tol, f"{variant} N={n_out} K={k_in} M={m_rows}: abs={max_abs:.2e}"
 
     # Scales/biases dtypes (bf16, fp16, fp32) + x in fp32 + chunked M=10
@@ -1391,7 +1391,7 @@ def test_w10_d3_head_odd_n_small_k_dtypes_and_chunked_m(variant):
             mx.eval(out, ref)
             assert out.shape == (m_rows, 301) and out.dtype == mx.float32
             max_abs, _ = _err_metrics(out, ref)
-            tol = 1.5e-2 if variant in ("tgx_hw", "mma_h16") else (3e-3 if variant in ("r4_hpre", "r2_hpre", "m8n32_k128", "r4_hpre_sp", "m1_r4_pf", "m1_r4_qh16c", "m1_r4_qh16c_s4", "m1_r4_qh16c_h2", "m1_r2_qh16c", "m1_v8_r4_qh16c", "m1_v8_r2_qh16c", *Q.W18_HEAD_VARIANTS) else 2e-4)
+            tol = 1.5e-2 if variant in ("tgx_hw", "mma_h16") else (3e-3 if variant in ("r4_hpre", "r2_hpre", "m8n32_k128", "r4_hpre_sp", "m1_r4_pf", "m1_r4_qh16c", "m1_r4_qh16c_s4", "m1_r4_qh16c_h2", "m1_r2_qh16c", "m1_v8_r4_qh16c", "m1_v8_r2_qh16c", *Q.W18_HEAD_VARIANTS, "p16_r2_u4h4", "p16_r2_hacc") else 2e-4)
             assert max_abs < tol, f"{variant} meta={meta_dt} x={x_dt} M={m_rows}: abs={max_abs:.2e}"
 
 
@@ -1400,7 +1400,7 @@ def test_w10_d3_head_alignment_noncontig_and_tg256(variant):
     """Verify non-contiguous transposed x, byte-offset misaligned x (G13 16B guard), and tg=256."""
     qlin = _make_q8_linear(256, 259, seed=1400, scale=0.02)
     w_f32 = _dequant_fp32(qlin)
-    tol = 1.5e-2 if variant in ("tgx_hw", "mma_h16") else (3e-3 if variant in ("r4_hpre", "r2_hpre", "m8n32_k128", "r4_hpre_sp", "m1_r4_pf", "m1_r4_qh16c", "m1_r4_qh16c_s4", "m1_r4_qh16c_h2", "m1_r2_qh16c", "m1_v8_r4_qh16c", "m1_v8_r2_qh16c", *Q.W18_HEAD_VARIANTS) else 2e-4)
+    tol = 1.5e-2 if variant in ("tgx_hw", "mma_h16") else (3e-3 if variant in ("r4_hpre", "r2_hpre", "m8n32_k128", "r4_hpre_sp", "m1_r4_pf", "m1_r4_qh16c", "m1_r4_qh16c_s4", "m1_r4_qh16c_h2", "m1_r2_qh16c", "m1_v8_r4_qh16c", "m1_v8_r2_qh16c", *Q.W18_HEAD_VARIANTS, "p16_r2_u4h4", "p16_r2_hacc") else 2e-4)
 
     # Non-contiguous transposed x
     x_nc = (mx.random.normal((256, 4)) * 0.5).astype(mx.bfloat16).T
@@ -2239,7 +2239,7 @@ def test_w13_lm_head_predeq_m1_to_m6_bf16_and_f32(variant: str):
     assert float(mx.max(mx.abs(out_m - ref_m)).item()) < 2e-5
 
     # C16 real-G13 winners (`#263`, b4a1a047): M=3 r4_qdot, M=4 r4_fpre_sp, M=5 r4_fpre_sp
-    assert Q.DEFAULT_Q8_HEAD_PER_M_VARIANTS == {2: "r4_fpre_sp", 3: "r4_fpre_sp", 4: "r4_fpre_sp", 5: "r4_fpre_sp"}
+    assert Q.DEFAULT_Q8_HEAD_PER_M_VARIANTS == {3: "r4_qdot", 4: "r4_fpre_sp", 5: "r4_fpre_sp"}
     x5 = (mx.random.normal((1, 5, 512)) * 0.5).astype(mx.bfloat16)
     y5_def = Q.q8_decode_head(x5, ql.weight, ql.scales, ql.biases)
     y5_exp = Q.q8_decode_head(x5, ql.weight, ql.scales, ql.biases, variant="r4_fpre_sp")
@@ -3474,3 +3474,539 @@ def test_w18_head_bmax_unaligned_chunked_compile_cpu_empty():
 
     # 6. Warmup smoke
     Q.warmup_m1max_q8_kernels(include_per_m=False, include_w8=False, include_head_bmax=True)
+
+
+# ---------------------------------------------------------------------------
+# Wave 19 (`W19-FP16-NORM-FEED` + `W19-DENSE-W2-SPARSE`) Exhaustive Suite
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "variant",
+    ["m1_h2c_r4", "m1_h2c_r4_s4", "m1_h2c_r4_h2", "m1_h2c_v8_r4", "m1_h2c_rx_v8_r4", "m1_h2c_rx_v8_r4_s4", "m1_h2c_rx_v8_r8", "m1_r4_qh16c", "m1_v8_r4_qdot"],
+)
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("m_rows", [1, 2, 3, 4, 5])
+def test_w19_fp16_norm_feed_trunk_parity(variant: str, bits: int, m_rows: int):
+    """W19-FP16-NORM-FEED: native `float16` x produces bit-identical (0-ULP vs bf16-exact x) `bfloat16` out!"""
+    mx.random.seed(1920 + bits * 31 + m_rows)
+    N, K = 256, 512
+    lin = nn.Linear(K, N, bias=False)
+    lin.weight = (mx.random.normal((N, K)) * 0.03).astype(mx.bfloat16)
+    ql = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=bits, mode="affine")
+
+    # BF16 numbers in normal range are 100% exactly representable in FP16 -> 0-ULP parity vs bf16 path!
+    x_bf = (mx.random.normal((1, m_rows, K)) * 0.5).astype(mx.bfloat16)
+    x_fp = x_bf.astype(mx.float16)
+    res = (mx.random.normal((1, m_rows, N)) * 0.25).astype(mx.bfloat16)
+
+    y_bf = Q.skinny_q4_gemv(x_bf, ql.weight, ql.scales, ql.biases, bits=bits, variant=variant)
+    y_fp = Q.skinny_q4_gemv(x_fp, ql.weight, ql.scales, ql.biases, bits=bits, variant=variant)
+    c_bf = Q.q8_gemv_crelu2(x_bf, ql.weight, ql.scales, ql.biases, 16.0, bits=bits, variant=variant, force_custom_m1=True)
+    c_fp_b = Q.q8_gemv_crelu2(x_fp, ql.weight, ql.scales, ql.biases, 16.0, bits=bits, variant=variant, force_custom_m1=True)
+    c_fp_h = Q.q8_gemv_crelu2(x_fp, ql.weight, ql.scales, ql.biases, 16.0, bits=bits, variant=variant, force_custom_m1=True, out_dtype=mx.float16)
+    a_bf = Q.q8_gemv_add(x_bf, ql.weight, ql.scales, ql.biases, res, bits=bits, variant=variant, force_custom_m1=True)
+    a_fp = Q.q8_gemv_add(x_fp, ql.weight, ql.scales, ql.biases, res, bits=bits, variant=variant, force_custom_m1=True)
+    mx.eval(y_bf, y_fp, c_bf, c_fp_b, c_fp_h, a_bf, a_fp)
+
+    assert y_fp.dtype == mx.bfloat16 and c_fp_b.dtype == mx.bfloat16 and c_fp_h.dtype == mx.float16 and a_fp.dtype == mx.bfloat16
+    assert _is_bit_equal(y_fp, y_bf), f"gemv fp16 diverged for {variant} Q{bits} M={m_rows}"
+    assert _is_bit_equal(c_fp_b, c_bf), f"crelu2 bf16-out diverged for {variant} Q{bits} M={m_rows}"
+    # Every BF16 value >= 2^-14 (~6.1e-5) is 100% bit-exact in FP16; subnormals < 6.1e-5 have <= 1e-6 rounding.
+    c_diff = mx.abs(c_fp_h.astype(mx.float32) - c_bf.astype(mx.float32))
+    c_diff_norm = mx.where(c_bf.astype(mx.float32) >= 6.11e-5, c_diff, mx.zeros_like(c_diff))
+    mx.eval(c_diff, c_diff_norm)
+    assert float(mx.max(c_diff_norm).item()) == 0.0, f"crelu2 fp16-out non-zero err above 2^-14 for {variant}"
+    assert float(mx.max(c_diff).item()) < 1e-6, f"crelu2 fp16-out subnormal err > 1e-6 for {variant}"
+    assert _is_bit_equal(a_fp, a_bf), f"gemv_add fp16 diverged for {variant} Q{bits} M={m_rows}"
+
+
+def test_w19_fp16_norm_feed_g13_linear_dual_head_compile_and_stock_safety():
+    """Verify G13TrunkQ8Linear (custom + stock_bf16 + prefill), dual GEMV, lm_head+bmax, compile & CPU on FP16 x."""
+    mx.random.seed(1933)
+    N, K = 256, 512
+    lin = nn.Linear(K, N, bias=False)
+    lin.weight = (mx.random.normal((N, K)) * 0.03).astype(mx.bfloat16)
+    ql = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=4, mode="affine")
+
+    # 1. G13TrunkQ8Linear custom routes + stock_bf16 (MUST return bfloat16, NEVER float32!) + prefill
+    m_cust = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=4, mode="affine")
+    m_cust.__class__ = Q.G13TrunkQ8Linear
+    object.__setattr__(m_cust, "_decode_routes", {1: "stock_bf16", 2: "m1_h2c_r4", 3: "m1_h2c_r4_s4", 4: "m1_h2c_rx_v8_r4"})
+    object.__setattr__(m_cust, "_prefill_mode", "hybrid")
+    object.__setattr__(m_cust, "_prefill_min_rows", 64)
+    object.__setattr__(m_cust, "_prefill_mma_min_rows", 16)
+    object.__setattr__(m_cust, "_prefill_mma_variant", "w15_auto")
+
+    for m_rows in (1, 2, 3, 4, 24, 72):
+        x_bf = (mx.random.normal((1, m_rows, K)) * 0.5).astype(mx.bfloat16)
+        x_fp = x_bf.astype(mx.float16)
+        ob = m_cust(x_bf)
+        of = m_cust(x_fp)
+        mx.eval(ob, of)
+        assert of.dtype == mx.bfloat16, f"G13TrunkQ8Linear M={m_rows} leaked dtype={of.dtype}"
+        assert _is_bit_equal(of, ob), f"G13TrunkQ8Linear M={m_rows} fp16 != bf16"
+
+    # mx.compile with native float16 x
+    fc = mx.compile(lambda z: m_cust(z))
+    x3 = (mx.random.normal((1, 3, K)) * 0.5).astype(mx.float16)
+    oc, oe = fc(x3), m_cust(x3)
+    mx.eval(oc, oe)
+    assert oc.dtype == mx.bfloat16 and _is_bit_equal(oc, oe)
+
+    # 2. q4_bf16_dual_gemv with native float16 x
+    wb = (mx.random.normal((64, K)) * 0.03).astype(mx.bfloat16)
+    x_bf3 = (mx.random.normal((1, 3, K)) * 0.5).astype(mx.bfloat16)
+    x_fp3 = x_bf3.astype(mx.float16)
+    oq_b, ob_b = Q.q4_bf16_dual_gemv(x_bf3, ql.weight, ql.scales, ql.biases, wb, bits=4, variant="m1_h2c_rx_v8_r4")
+    oq_f, ob_f = Q.q4_bf16_dual_gemv(x_fp3, ql.weight, ql.scales, ql.biases, wb, bits=4, variant="m1_h2c_rx_v8_r4")
+    mx.eval(oq_b, ob_b, oq_f, ob_f)
+    assert oq_f.dtype == mx.bfloat16 and ob_f.dtype == mx.bfloat16
+    assert _is_bit_equal(oq_f, oq_b) and _is_bit_equal(ob_f, ob_b)
+
+    # 3. q8_decode_head (`r4_fpre_sp` & `m1_h2c_rx_v8_r4`) with native float16 x + return_bmax=True (32 & 128)
+    ql8 = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=8, mode="affine")
+    for hv in ("r4_fpre_sp", "m1_h2c_rx_v8_r4"):
+        for bsz in (32, 128):
+            lb, bb = Q.q8_decode_head(x_bf3, ql8.weight, ql8.scales, ql8.biases, variant=hv, return_bmax=True, bmax_block_size=bsz)
+            lf, bf = Q.q8_decode_head(x_fp3, ql8.weight, ql8.scales, ql8.biases, variant=hv, return_bmax=True, bmax_block_size=bsz)
+            mx.eval(lb, bb, lf, bf)
+            assert _is_bit_equal(lf, lb), f"head fp16 logits diverged for {hv} b={bsz}"
+            _assert_bmax_bit_exact(bf, bb, f"head fp16 bmax {hv} b={bsz}")
+
+
+@pytest.mark.parametrize("variant", list(Q.W19_SPARSE_COL_VARIANTS))
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("m_rows", [1, 2, 3, 4])
+@pytest.mark.parametrize("h_dtype", [mx.bfloat16, mx.float16])
+def test_w19_sparse_col_high_occupancy_parity(variant: str, bits: int, m_rows: int, h_dtype):
+    """W19-DENSE-W2-SPARSE: 32-core high-occupancy `tok_*` & `bal_*_sk*` exact parity on bf16 & fp16 h."""
+    mx.random.seed(1950 + bits * 17 + m_rows)
+    N, K = 384, 512
+    wf = (mx.random.normal((N, K)) * 0.03).astype(mx.bfloat16)
+    wc, sc, bc = mx.quantize(mx.transpose(wf), group_size=64, bits=bits, mode="affine")
+    wc_f32 = mx.dequantize(wc, sc.astype(mx.float32), bc.astype(mx.float32), group_size=64, bits=bits, mode="affine", dtype=mx.float32)
+
+    # Correlated ~70% sparse ReLU^2 activations + fused residual check!
+    raw = mx.maximum(mx.random.normal((1, m_rows, K)) - 0.6, 0.0)
+    h = (raw * raw).astype(h_dtype)
+    res = (mx.random.normal((1, m_rows, N)) * 0.25).astype(mx.bfloat16)
+    ref = (h.astype(mx.float32) @ wc_f32).astype(mx.bfloat16)
+    ref_add = (ref.astype(mx.float32) + res.astype(mx.float32)).astype(mx.bfloat16)
+
+    out = Q.q_sparse_col_gemv(h, wc, sc, bc, bits=bits, variant=variant)
+    out_add = Q.q_sparse_col_gemv(h, wc, sc, bc, residual=res, bits=bits, variant=variant)
+    unfused_add = out + res
+    mx.eval(out, out_add, unfused_add, ref)
+    assert out.dtype == mx.bfloat16 and out_add.dtype == mx.bfloat16
+    _assert_bf16_close(out, ref, max_ulp=1, min_mag=1e-2, near_zero_atol=5e-3, ctx=f"W19 spcol {variant} Q{bits} M={m_rows}")
+    # Fused + residual MUST be 0-ULP bit-identical to unfused `out + res`!
+    assert _is_bit_equal(out_add, unfused_add), f"W19 spcol+res fusion not bit-exact for {variant} Q{bits} M={m_rows}"
+
+
+def test_w19_sparse_col_all_zero_neg_zero_linear_and_warmup():
+    """Verify 100% zero (+0.0/-0.0), 0% dense, per-M G13SparseColQLinear (bf16 & fp16), compile & W19 warmup."""
+    mx.random.seed(1977)
+    N, K = 384, 512
+    lin = nn.Linear(K, N, bias=False)
+    lin.weight = (mx.random.normal((N, K)) * 0.03).astype(mx.bfloat16)
+    per_m = {1: "tok_b64_s4_z2", 2: "tok_b128_s4_z2", 3: "bal_b128_s4_sk2", 4: "bal_b128_s4_sk4"}
+    mod = Q.G13SparseColQLinear.from_bf16_linear(lin, bits=8, decode_variant=per_m)
+    mod.eval()
+    assert "_decode_variant" not in mod.parameters()
+    wc_f32 = mx.dequantize(mod.weight, mod.scales.astype(mx.float32), mod.biases.astype(mx.float32), group_size=64, bits=8, mode="affine", dtype=mx.float32)
+
+    # All-zero (+0.0 & -0.0) MUST return exact 0.0 across all W19 variants!
+    z_neg = mx.array([-0.0] * (2 * K), dtype=mx.float16).reshape(1, 2, K)
+    for sv in Q.W19_SPARSE_COL_VARIANTS:
+        oz = Q.q_sparse_col_gemv(z_neg, mod.weight, mod.scales, mod.biases, bits=8, variant=sv)
+        mx.eval(oz)
+        assert float(mx.max(mx.abs(oz.astype(mx.float32))).item()) == 0.0
+
+    # Per-M decode (M=1..4) + prefill (M=32) on BOTH bfloat16 & float16 + mx.compile!
+    f_comp = mx.compile(lambda z: mod(z))
+    for m_rows in (1, 2, 3, 4, 32):
+        for dt in (mx.bfloat16, mx.float16):
+            h = (mx.maximum(mx.random.normal((1, m_rows, K)) - 0.5, 0.0) ** 2).astype(dt)
+            y_e = mod(h)
+            y_c = f_comp(h)
+            ref = (h.astype(mx.float32) @ wc_f32).astype(mx.bfloat16)
+            mx.eval(y_e, y_c, ref)
+            assert y_e.dtype == mx.bfloat16 and y_c.dtype == mx.bfloat16
+            assert _is_bit_equal(y_e, y_c)
+            if m_rows <= 4:
+                _assert_bf16_close(y_e, ref, max_ulp=1, min_mag=1e-2, near_zero_atol=5e-3, ctx=f"G13SparseCol M={m_rows} {dt}")
+            else:
+                assert _err_metrics(y_e, ref)[1] < 1.5e-2, f"G13SparseCol prefill M={m_rows} {dt} err={_err_metrics(y_e, ref)}"
+
+    Q.warmup_m1max_q8_kernels(include_per_m=False, include_w8=False, include_w19=True)
+
+
+
+# ---------------------------------------------------------------------------
+# Wave 21 (`W21-1 rx_v16/v32` + `W21-PREDEQ-128B` + `W21-M8-MMA`) Exhaustive Suite
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("variant", list(Q.W21_TRUNK_DECODE_VARIANTS))
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("m_rows", [1, 2, 3, 4, 5, 6])
+def test_w21_trunk_all_variants_parity(variant: str, bits: int, m_rows: int):
+    """Verify all 14 Wave 21 trunk variants across Q4/Q8, M=1..6, bf16/fp16 x, gemv/crelu2/add."""
+    mx.random.seed(2100 + bits * 41 + m_rows)
+    N, K = 256, 1024
+    lin = nn.Linear(K, N, bias=False)
+    lin.weight = (mx.random.normal((N, K)) * 0.03).astype(mx.bfloat16)
+    ql = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=bits, mode="affine")
+
+    x_bf = (mx.random.normal((1, m_rows, K)) * 0.5).astype(mx.bfloat16)
+    x_fp = x_bf.astype(mx.float16)
+    res = (mx.random.normal((1, m_rows, N)) * 0.25).astype(mx.bfloat16)
+
+    ref_f32 = mx.quantized_matmul(
+        x_bf.astype(mx.float32), ql.weight, scales=ql.scales, biases=ql.biases,
+        transpose=True, group_size=64, bits=bits, mode="affine",
+    )
+    ref_bf = ref_f32.astype(mx.bfloat16)
+    r_pos = mx.maximum(ref_f32, 0.0)
+    c_val = 16.0 * mx.tanh(r_pos / 16.0)
+    ref_cr_bf = (c_val * c_val).astype(mx.bfloat16)
+
+    y_bf = Q.skinny_q4_gemv(x_bf, ql.weight, ql.scales, ql.biases, bits=bits, variant=variant)
+    y_fp = Q.skinny_q4_gemv(x_fp, ql.weight, ql.scales, ql.biases, bits=bits, variant=variant)
+    c_bf = Q.q8_gemv_crelu2(x_bf, ql.weight, ql.scales, ql.biases, 16.0, bits=bits, variant=variant, force_custom_m1=True)
+    c_fp_b = Q.q8_gemv_crelu2(x_fp, ql.weight, ql.scales, ql.biases, 16.0, bits=bits, variant=variant, force_custom_m1=True)
+    c_fp_h = Q.q8_gemv_crelu2(x_fp, ql.weight, ql.scales, ql.biases, 16.0, bits=bits, variant=variant, force_custom_m1=True, out_dtype=mx.float16)
+    a_bf = Q.q8_gemv_add(x_bf, ql.weight, ql.scales, ql.biases, res, bits=bits, variant=variant, force_custom_m1=True)
+    a_fp = Q.q8_gemv_add(x_fp, ql.weight, ql.scales, ql.biases, res, bits=bits, variant=variant, force_custom_m1=True)
+    mx.eval(ref_bf, ref_cr_bf, y_bf, y_fp, c_bf, c_fp_b, c_fp_h, a_bf, a_fp)
+
+    assert y_fp.dtype == mx.bfloat16 and c_fp_b.dtype == mx.bfloat16 and c_fp_h.dtype == mx.float16 and a_fp.dtype == mx.bfloat16
+    # Native fp16 path MUST be 0-ULP bit-identical to bf16 path on bf16-exact inputs!
+    assert _is_bit_equal(y_fp, y_bf), f"W21 gemv fp16 != bf16 for {variant} Q{bits} M={m_rows}"
+    assert _is_bit_equal(c_fp_b, c_bf), f"W21 crelu2 bf16 fp16 != bf16 for {variant} Q{bits} M={m_rows}"
+    assert _is_bit_equal(a_fp, a_bf), f"W21 add fp16 != bf16 for {variant} Q{bits} M={m_rows}"
+    # Fused + residual MUST be 0-ULP bit-identical to unfused `y_fp + res`!
+    unfused_add = y_fp + res
+    mx.eval(unfused_add)
+    assert _is_bit_equal(a_fp, unfused_add), f"W21 add fusion diverged for {variant} Q{bits} M={m_rows}"
+    # crelu2 fp16-out MUST be exact above 2^-14 and < 1e-6 on subnormals!
+    c_diff = mx.abs(c_fp_h.astype(mx.float32) - c_bf.astype(mx.float32))
+    c_diff_norm = mx.where(c_bf.astype(mx.float32) >= 6.11e-5, c_diff, mx.zeros_like(c_diff))
+    mx.eval(c_diff, c_diff_norm)
+    assert float(mx.max(c_diff_norm).item()) == 0.0
+    assert float(mx.max(c_diff).item()) < 1e-6
+
+    # Numerical accuracy vs FP32 reference:
+    if variant in Q.C26_FPRE_DECODE_VARIANTS:
+        _assert_bf16_close(y_fp, ref_bf, max_ulp=1, min_mag=1e-2, near_zero_atol=2e-3, ctx=f"W21/C26 exact {variant} Q{bits} M={m_rows}")
+    else:
+        max_abs, rel = _err_metrics(y_fp, ref_bf)
+        assert max_abs < 6e-2 and rel < 1.5e-2, f"W21 {variant} Q{bits} M={m_rows}: max_abs={max_abs}, rel={rel}"
+    max_cr, rel_cr = _err_metrics(c_bf, ref_cr_bf)
+    assert max_cr < 0.35 and rel_cr < 2.5e-2, f"W21 crelu2 {variant} Q{bits} M={m_rows}: max={max_cr}, rel={rel_cr}"
+
+
+def test_w21_routed_up_k768_and_large_crelu2_headroom():
+    """Verify `K=768` (`28L Q8 routed_up+add`) & `|x|=256` (`shared_w2` `crelu2` range) overflow safety."""
+    mx.random.seed(2137)
+    # 1. K=768 Q8 routed_up+add across all Wave 21 variants (incl. clean fallback for rx_v16/v32!)
+    N, K = 256, 768
+    lin = nn.Linear(K, N, bias=False)
+    lin.weight = (mx.random.normal((N, K)) * 0.03).astype(mx.bfloat16)
+    ql8 = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=8, mode="affine")
+    for m_rows in (1, 2, 3, 4, 5):
+        xh = (mx.random.normal((1, m_rows, K)) * 0.5).astype(mx.float16)
+        res = (mx.random.normal((1, m_rows, N)) * 0.25).astype(mx.bfloat16)
+        ref = mx.quantized_matmul(
+            xh.astype(mx.float32), ql8.weight, scales=ql8.scales, biases=ql8.biases,
+            transpose=True, group_size=64, bits=8, mode="affine",
+        ).astype(mx.bfloat16) + res
+        mx.eval(ref)
+        for v in Q.W21_TRUNK_DECODE_VARIANTS:
+            out = Q.q8_gemv_add(xh, ql8.weight, ql8.scales, ql8.biases, res, bits=8, variant=v, force_custom_m1=True)
+            mx.eval(out)
+            assert out.dtype == mx.bfloat16
+            max_abs, rel = _err_metrics(out, ref)
+            assert max_abs < 6e-2 and rel < 1.5e-2, f"K=768 {v} M={m_rows}: max={max_abs}, rel={rel}"
+
+    # 2. Large |x|=256 (`shared_w2` crelu2 activation range!) Q4 overflow headroom test!
+    N4, K4 = 128, 1024
+    lin4 = nn.Linear(K4, N4, bias=False)
+    lin4.weight = (mx.random.normal((N4, K4)) * 0.015).astype(mx.bfloat16)
+    ql4 = nn.QuantizedLinear.from_linear(lin4, group_size=64, bits=4, mode="affine")
+    # Worst-case sparse high-amplitude crelu2 vector (values up to 256.0!)
+    raw = mx.maximum(mx.random.normal((1, 3, K4)) - 0.8, 0.0)
+    x_big = mx.minimum((raw * 8.0) ** 2, 256.0).astype(mx.float16)
+    ref4 = mx.quantized_matmul(
+        x_big.astype(mx.float32), ql4.weight, scales=ql4.scales, biases=ql4.biases,
+        transpose=True, group_size=64, bits=4, mode="affine",
+    ).astype(mx.bfloat16)
+    mx.eval(ref4)
+    for v in Q.W21_TRUNK_DECODE_VARIANTS:
+        out4 = Q.skinny_q4_gemv(x_big, ql4.weight, ql4.scales, ql4.biases, bits=4, variant=v)
+        mx.eval(out4)
+        assert not bool(mx.any(mx.isnan(out4) | mx.isinf(out4)).item()), f"Overflow/NaN on |x|=256 for {v}"
+        _, rel4 = _err_metrics(out4, ref4)
+        assert rel4 < 2.5e-2, f"|x|=256 {v} rel={rel4}"
+
+
+@pytest.mark.parametrize("variant", list(Q.W21_HEAD_VARIANTS))
+@pytest.mark.parametrize("m_rows", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("bmax_bs", [32, 64, 128])
+@pytest.mark.parametrize("x_dtype", [mx.float16, mx.bfloat16, mx.float32])
+def test_w21_head_bmax_parity(variant: str, m_rows: int, bmax_bs: int, x_dtype):
+    """Verify Wave 21 `lm_head` variants (incl. `TG=256 r_tiles=1` @ `bmax=32`) & bitwise `bmax`."""
+    mx.random.seed(2150 + m_rows * 13 + bmax_bs)
+    V, K = 384, 512
+    lin = nn.Linear(K, V, bias=False)
+    lin.weight = (mx.random.normal((V, K)) * 0.03).astype(mx.bfloat16)
+    ql = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=8, mode="affine")
+
+    x = (mx.random.normal((1, m_rows, K)) * 0.5).astype(x_dtype)
+    ref_logits = mx.quantized_matmul(
+        x.astype(mx.float32), ql.weight, scales=ql.scales, biases=ql.biases,
+        transpose=True, group_size=64, bits=8, mode="affine",
+    )
+    logits_plain = Q.q8_decode_head(x, ql.weight, ql.scales, ql.biases, variant=variant)
+    logits_bm, bmax = Q.q8_decode_head(
+        x, ql.weight, ql.scales, ql.biases, variant=variant, return_bmax=True, bmax_block_size=bmax_bs
+    )
+    mx.eval(ref_logits, logits_plain, logits_bm, bmax)
+
+    assert logits_bm.dtype == mx.float32 and bmax.dtype == mx.float32
+    assert bmax.shape == (1, m_rows, (V + bmax_bs - 1) // bmax_bs)
+    assert _is_bit_equal(logits_bm, logits_plain), f"W21 head bmax logits diverged for {variant}"
+    _assert_bmax_bit_exact(bmax, _ref_stage1_bmax(logits_bm, bmax_bs), f"W21 head bmax {variant} M={m_rows} b={bmax_bs}")
+    max_abs = float(mx.max(mx.abs(logits_bm - ref_logits)).item())
+    if variant in Q.C26_FPRE_HEAD_VARIANTS:
+        assert max_abs < 5e-5, f"Exact W21/C26 head {variant} max_abs={max_abs}"
+    else:
+        assert max_abs < 1.5e-2, f"Half W21 head {variant} max_abs={max_abs}"
+
+
+def test_w21_edge_cases_unaligned_odd_n_ieee_bmax_g13_linear_compile_and_warmup():
+    """Verify odd-N, odd-V bmax, NaN/+Inf/-Inf bmax, unaligned 16B slices, small-K, B>1, G13Linear, compile, CPU & warmup."""
+    mx.random.seed(2199)
+    # 1. Odd-V (`V=277`), NaN / +Inf / -Inf, and unaligned 16B slices on W21 `lm_head` + `bmax`!
+    V_odd, K = 277, 512
+    lin_v = nn.Linear(K, V_odd, bias=False)
+    lin_v.weight = (mx.random.normal((V_odd, K)) * 0.03).astype(mx.bfloat16)
+    ql_v = nn.QuantizedLinear.from_linear(lin_v, group_size=64, bits=8, mode="affine")
+
+    x_buf = (mx.random.normal((2, K + 1)) * 0.5).astype(mx.float16)
+    x_unalign = x_buf[:, 1:]  # 2-byte unaligned pointer!
+    x_ieee = mx.array(x_unalign)
+    # Row 0 normal, row 1 has +inf, row 2 has NaN
+    x_nan = mx.concatenate([
+        (mx.random.normal((1, K)) * 0.5).astype(mx.float16),
+        mx.full((1, K), float("inf"), dtype=mx.float16),
+        mx.full((1, K), float("nan"), dtype=mx.float16),
+    ], axis=0)
+    for hv in Q.W21_HEAD_VARIANTS:
+        for bsz in (32, 128):
+            l_u, b_u = Q.q8_decode_head(x_unalign, ql_v.weight, ql_v.scales, ql_v.biases, variant=hv, return_bmax=True, bmax_block_size=bsz)
+            l_n, b_n = Q.q8_decode_head(x_nan, ql_v.weight, ql_v.scales, ql_v.biases, variant=hv, return_bmax=True, bmax_block_size=bsz)
+            mx.eval(l_u, b_u, l_n, b_n)
+            _assert_bmax_bit_exact(b_u, _ref_stage1_bmax(l_u, bsz), f"W21 odd-V unaligned {hv} b={bsz}")
+            _assert_bmax_bit_exact(b_n, _ref_stage1_bmax(l_n, bsz), f"W21 IEEE NaN/Inf {hv} b={bsz}")
+
+    # 2. Odd-N (`N=131`), unaligned 16B slices, small K (`K=64`), B=2 non-contiguous x across ALL W21 trunk variants!
+    for bits in (4, 8):
+        for N_t, K_t in ((131, 512), (128, 64), (128, 1024)):
+            lin_t = nn.Linear(K_t, N_t, bias=False)
+            lin_t.weight = (mx.random.normal((N_t, K_t)) * 0.03).astype(mx.bfloat16)
+            ql_t = nn.QuantizedLinear.from_linear(lin_t, group_size=64, bits=bits, mode="affine")
+            xb_buf = (mx.random.normal((2, 2, K_t + 1)) * 0.5).astype(mx.float16)
+            xt = xb_buf[:, :, 1:] if N_t == 131 else mx.swapaxes((mx.random.normal((2, K_t, 2)) * 0.5).astype(mx.float16), 1, 2)
+            ref_t = mx.quantized_matmul(
+                xt.astype(mx.float32), ql_t.weight, scales=ql_t.scales, biases=ql_t.biases,
+                transpose=True, group_size=64, bits=bits, mode="affine",
+            ).astype(mx.bfloat16)
+            mx.eval(ref_t)
+            for dv in ("m1_h2c_rx_v16_r4", "m1_h2c_rx_v32_r4", "p16_r2_hacc", "p16_r2_u4h4", "p16_r2_fpre", "p16_r4_hacc", "p16_r4_u4_fpre", "p8_r2_u4_hacc", "m8_n32_k64_z3c", "m8_n32_k128_u4"):
+                yt = Q.skinny_q4_gemv(xt, ql_t.weight, ql_t.scales, ql_t.biases, bits=bits, variant=dv)
+                mx.eval(yt)
+                assert yt.shape == (2, 2, N_t) and yt.dtype == mx.bfloat16
+                max_abs, rel = _err_metrics(yt, ref_t)
+                assert max_abs < 6e-2 and rel < 2.0e-2, f"W21 edge N={N_t} K={K_t} Q{bits} {dv}: max={max_abs}, rel={rel}"
+
+    # 3. G13TrunkQ8Linear with Wave 21 routes (`float16` & `bfloat16` x) + mx.compile + CPU fallback!
+    lin_g = nn.Linear(1024, 256, bias=False)
+    lin_g.weight = (mx.random.normal((256, 1024)) * 0.03).astype(mx.bfloat16)
+    for bits, routes in (
+        (4, {1: "p16_r2_hacc", 2: "m1_h2c_rx_v16_r4", 3: "p16_r2_fpre", 4: "p16_r4_hacc", 5: "m8_n32_k64_z3c"}),
+        (8, {1: "p16_r4_hacc", 2: "p16_r2_u4h4", 3: "p16_r4_u4_fpre", 4: "m8_n32_k128_u4", 5: "p8_r2_u4_hacc"}),
+    ):
+        mod = nn.QuantizedLinear.from_linear(lin_g, group_size=64, bits=bits, mode="affine")
+        mod.__class__ = Q.G13TrunkQ8Linear
+        object.__setattr__(mod, "_decode_routes", routes)
+        mod.eval()
+        mx.eval(mod.parameters())
+        f_comp = mx.compile(lambda z: mod(z))
+        for m_rows in (1, 2, 3, 4, 5):
+            xb = (mx.random.normal((1, m_rows, 1024)) * 0.5).astype(mx.bfloat16)
+            xh = xb.astype(mx.float16)
+            mx.eval(xb, xh)
+            ob, oh, oc = mod(xb), mod(xh), f_comp(xh)
+            mx.eval(ob, oh, oc)
+            assert oh.dtype == mx.bfloat16 and oc.dtype == mx.bfloat16
+            assert _is_bit_equal(oh, ob) and _is_bit_equal(oc, oh)
+
+    # 4. CPU fallback check
+    old_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        xc = (mx.random.normal((1, 3, 512)) * 0.5).astype(mx.float16)
+        yc = Q.skinny_q4_gemv(xc, ql_v.weight, ql_v.scales, ql_v.biases, bits=8, variant="p16_r2_hacc")
+        lc, bc = Q.q8_decode_head(xc, ql_v.weight, ql_v.scales, ql_v.biases, variant="p16_r2_fpre", return_bmax=True, bmax_block_size=32)
+        mx.eval(yc, lc, bc)
+        assert yc.dtype == mx.bfloat16 and lc.dtype == mx.float32
+        _assert_bmax_bit_exact(bc, _ref_stage1_bmax(lc, 32), "W21 CPU fallback")
+    finally:
+        mx.set_default_device(old_dev)
+
+    # 5. Warmup smoke
+    Q.warmup_m1max_q8_kernels(include_per_m=False, include_w8=False, include_w21=True)
+
+
+@pytest.mark.parametrize("variant", list(Q.C26_FPRE_DECODE_VARIANTS))
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("m_rows", [1, 2, 3, 4, 5])
+def test_c26_fpre_strict_fp32_under_1e5_pure_bf16(variant: str, bits: int, m_rows: int):
+    """C26 gate: pure-bfloat16 input, strict FP32 accumulation (<= 1e-5 error vs dense FP32, 0 hacc, 0 casts)."""
+    mx.random.seed(2600 + bits * 53 + m_rows)
+    N, K = 256, 1024
+    lin = nn.Linear(K, N, bias=False)
+    lin.weight = (mx.random.normal((N, K)) * 0.03).astype(mx.bfloat16)
+    ql = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=bits, mode="affine")
+    x_bf = (mx.random.normal((m_rows, K)) * 0.5).astype(mx.bfloat16)
+
+    # Dense FP32 reference: exact FP32 dequant (fma(float(q), float(sc), float(bi))) @ x_bf.astype(fp32)
+    ref_f32 = mx.quantized_matmul(
+        x_bf.astype(mx.float32), ql.weight, scales=ql.scales, biases=ql.biases,
+        transpose=True, group_size=64, bits=bits, mode="affine",
+    )
+    # Invoke the underlying C26 Metal kernel directly with out_mode="fp32" to verify raw FP32 accumulator <= 1e-5!
+    lanes, r_row, def_tg, _, _ = Q._w21_predeq_spec(variant)
+    kernel = Q._get_w21_predeq_q_kernel(
+        bits=bits, m_val=m_rows, variant=variant, out_mode="fp32", x_dtype="bf16", tg_size=def_tg
+    )
+    rows_per_tg = (def_tg // lanes) * r_row
+    n_tgs = (N + rows_per_tg - 1) // rows_per_tg
+    (y_f32,) = kernel(
+        inputs=[x_bf, ql.weight, ql.scales, ql.biases],
+        template=[("T_META", ql.scales.dtype)],
+        grid=(n_tgs * def_tg, 1, 1),
+        threadgroup=(def_tg, 1, 1),
+        output_shapes=[(m_rows, N)],
+        output_dtypes=[mx.float32],
+    )
+    # Also verify bf16 public API output has zero NaN/Inf and matches ref_f32.astype(bf16) within <= 1 ULP!
+    y_bf = Q.skinny_q4_gemv(x_bf, ql.weight, ql.scales, ql.biases, bits=bits, variant=variant)
+    mx.eval(ref_f32, y_f32, y_bf)
+
+    assert not bool(mx.any(mx.isnan(y_f32) | mx.isinf(y_f32)).item())
+    assert not bool(mx.any(mx.isnan(y_bf) | mx.isinf(y_bf)).item())
+    max_fp32_err = float(mx.max(mx.abs(y_f32 - ref_f32)).item())
+    assert max_fp32_err <= 1e-5, f"C26 FP32 accum drift {variant} Q{bits} M={m_rows}: err={max_fp32_err:.3e}"
+    _assert_bf16_close(
+        y_bf, ref_f32.astype(mx.bfloat16), max_ulp=1, min_mag=1e-2, near_zero_atol=1e-4,
+        ctx=f"C26 bf16 {variant} Q{bits} M={m_rows}",
+    )
+
+
+def test_c26_all_6_nemochonk_shapes_extreme_range_compile_and_warmup():
+    """Verify all 6 NemoChonk trunk shapes, extreme |x|=2048/tiny-scale=1e-5 (0 half underflow/overflow!),
+    G13TrunkQ8Linear pure-bf16 plan, mx.compile, odd-N, unaligned 16B slices, and warmup(include_c26=True)."""
+    mx.random.seed(2699)
+    # 1. All 6 NemoChonk K-dimensions & ops in pure bf16 (scaled N for fast M4 test):
+    shapes = [
+        ("gdp_wqkv",     4, 256, 3072, "gemv"),
+        ("shared_w1+cr", 4, 256, 3072, "crelu2"),
+        ("shared_w2",    4, 256, 4096, "gemv"),
+        ("gdp_oproj",    8, 256, 1536, "gemv"),
+        ("routed_up+ad", 8, 256,  768, "add"),
+        ("dense_w1+cr",  8, 256, 3072, "crelu2"),
+    ]
+    for label, bits, N, K, kind in shapes:
+        lin = nn.Linear(K, N, bias=False)
+        lin.weight = (mx.random.normal((N, K)) * 0.02).astype(mx.bfloat16)
+        ql = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=bits, mode="affine")
+        for m_rows in (1, 3, 5):
+            x_bf = (mx.random.normal((1, m_rows, K)) * 0.5).astype(mx.bfloat16)
+            res = (mx.random.normal((1, m_rows, N)) * 0.25).astype(mx.bfloat16)
+            ref_f32 = mx.quantized_matmul(
+                x_bf.astype(mx.float32), ql.weight, scales=ql.scales, biases=ql.biases,
+                transpose=True, group_size=64, bits=bits, mode="affine",
+            )
+            if kind == "crelu2":
+                ref_bf = Q._clamped_relu2_fallback(ref_f32.astype(mx.bfloat16), 16.0)
+            elif kind == "add":
+                ref_bf = ref_f32.astype(mx.bfloat16) + res
+            else:
+                ref_bf = ref_f32.astype(mx.bfloat16)
+            mx.eval(ref_bf)
+            for v in Q.C26_FPRE_DECODE_VARIANTS:
+                if kind == "gemv":
+                    y = Q.skinny_q4_gemv(x_bf, ql.weight, ql.scales, ql.biases, bits=bits, variant=v)
+                elif kind == "crelu2":
+                    y = Q.q8_gemv_crelu2(x_bf, ql.weight, ql.scales, ql.biases, 16.0, bits=bits, variant=v, force_custom_m1=True, out_dtype=mx.bfloat16)
+                else:
+                    y = Q.q8_gemv_add(x_bf, ql.weight, ql.scales, ql.biases, res, bits=bits, variant=v, force_custom_m1=True)
+                mx.eval(y)
+                assert y.dtype == mx.bfloat16 and y.shape == (1, m_rows, N)
+                assert not bool(mx.any(mx.isnan(y) | mx.isinf(y)).item()), f"NaN/Inf on {label} {v} M={m_rows}"
+                _assert_bf16_close(y, ref_bf, max_ulp=1, min_mag=1e-2, near_zero_atol=1e-3, ctx=f"C26 {label} {v} M={m_rows}")
+
+    # 2. Extreme bf16 dynamic range where FP16 (`hacc`) overflows (|x|=1e5) or underflows (scale=1e-7)!
+    for bits in (4, 8):
+        N, K = 128, 512
+        w_u32 = mx.random.randint(0, 2**31 - 1, (N, K // (8 if bits == 4 else 4)), dtype=mx.uint32)
+        sc_tiny = mx.full((N, K // 64), 1e-7, dtype=mx.bfloat16)
+        bi_tiny = mx.full((N, K // 64), -8e-7 if bits == 4 else -1.28e-5, dtype=mx.bfloat16)
+        x_huge = (mx.random.normal((3, K)) * 1e5).astype(mx.bfloat16)
+        ref_ext = mx.quantized_matmul(
+            x_huge.astype(mx.float32), w_u32, scales=sc_tiny, biases=bi_tiny,
+            transpose=True, group_size=64, bits=bits, mode="affine",
+        ).astype(mx.bfloat16)
+        mx.eval(ref_ext)
+        for v in Q.C26_FPRE_DECODE_VARIANTS:
+            y_ext = Q.skinny_q4_gemv(x_huge, w_u32, sc_tiny, bi_tiny, bits=bits, variant=v)
+            mx.eval(y_ext)
+            assert not bool(mx.any(mx.isnan(y_ext) | mx.isinf(y_ext)).item()), f"Extreme range overflow {v} Q{bits}"
+            _assert_bf16_close(y_ext, ref_ext, max_ulp=1, min_mag=1e-3, near_zero_atol=1e-4, ctx=f"C26 extreme {v} Q{bits}")
+
+    # 3. G13TrunkQ8Linear pure-bf16 pre-baked plan + mx.compile + odd-N + unaligned slice!
+    for bits, routes in (
+        (4, {1: "p16_r2_fpre_bfu4", 2: "p16_r2_fpre_t128_bfu4", 3: "p8_r2_u4_fpre_bfu4", 4: "p16_r4_fpre_bfu4", 5: "p16_r4_fpre_t128_bfu4"}),
+        (8, {1: "p16_r2_fpre_t128", 2: "p8_r2_u4_fpre", 3: "p8_r2_u4_fpre_t128", 4: "p16_r4_fpre", 5: "p8_r4_u4_fpre_t128"}),
+    ):
+        lin_g = nn.Linear(1024, 131, bias=False)  # odd-N = 131!
+        lin_g.weight = (mx.random.normal((131, 1024)) * 0.03).astype(mx.bfloat16)
+        mod = nn.QuantizedLinear.from_linear(lin_g, group_size=64, bits=bits, mode="affine")
+        mod.__class__ = Q.G13TrunkQ8Linear
+        object.__setattr__(mod, "_decode_routes", routes)
+        mod.eval()
+        mx.eval(mod.parameters())
+        f_comp = mx.compile(lambda z: mod(z))
+        for m_rows in (1, 2, 3, 4, 5):
+            xb_buf = (mx.random.normal((1, m_rows, 1025)) * 0.5).astype(mx.bfloat16)
+            mx.eval(xb_buf)
+            xb = xb_buf[:, :, :1024]
+            xb_unalign = xb_buf[:, :, 1:]
+            ref_g = mx.quantized_matmul(
+                xb.astype(mx.float32), mod.weight, scales=mod.scales, biases=mod.biases,
+                transpose=True, group_size=64, bits=bits, mode="affine",
+            ).astype(mx.bfloat16)
+            ref_u = mx.quantized_matmul(
+                xb_unalign.astype(mx.float32), mod.weight, scales=mod.scales, biases=mod.biases,
+                transpose=True, group_size=64, bits=bits, mode="affine",
+            ).astype(mx.bfloat16)
+            ob, oc, ou = mod(xb), f_comp(xb), mod(xb_unalign)
+            mx.eval(ref_g, ref_u, ob, oc, ou)
+            assert ob.dtype == mx.bfloat16 and oc.dtype == mx.bfloat16 and ou.dtype == mx.bfloat16
+            assert _is_bit_equal(ob, oc)
+            _assert_bf16_close(ob, ref_g, max_ulp=1, min_mag=1e-2, near_zero_atol=1e-3, ctx=f"C26 G13Linear Q{bits} M={m_rows}")
+            _assert_bf16_close(ou, ref_u, max_ulp=1, min_mag=1e-2, near_zero_atol=1e-3, ctx=f"C26 G13Linear unaligned Q{bits} M={m_rows}")
+
+    # 4. Warmup smoke (include_c26=True)
+    Q.warmup_m1max_q8_kernels(include_per_m=False, include_w8=False, include_c26=True)

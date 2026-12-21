@@ -53,6 +53,41 @@ _ENV_DATA: dict[bytes, bytes] | None = getattr(os.environ, "_data", None)
 _ENV_K_DECODE_COMPILE = b"OMLX_M1MAX_DECODE_COMPILE"
 _ENV_K_DECODE_COMPILE_MAX_M = b"OMLX_M1MAX_DECODE_COMPILE_MAX_M"
 _ENV_K_DSA_COMPILE = b"OMLX_M1MAX_DSA_COMPILE"
+_ENV_K_FP16_NORM_FEED = b"OMLX_M1MAX_FP16_NORM_FEED"
+
+
+def fp16_norm_feed_mode() -> int:
+    """Wave 19/20 (`W19-FP16-NORM-FEED`) native `float16` norm-feed mode (0=off, 1=selective G13-optimal [default], 2=all+DSA).
+
+    - `0` (`0|false|no|off`): all WideResidual norms emit `bfloat16` (C20 behavior).
+    - `1` (default, `1|true|on|selective`): emits native `float16` (0 extra dispatches!) ONLY where
+      the downstream kernel at that exact `M` is native-`half`:
+        * `32L Q4 GDP` at `M in (2, 3, 4)` (`wqkv_gate` native `m1_h2c_*` + `gdp_mega_v4_512`; `M=1, 5` stay `bfloat16` -> 0 casts!)
+        * `28L Q4 ShortcutMoE` `shared_w1+cr` at `M in (1, 2, 3)` (`M>=4` stays `bfloat16` -> 0 casts!)
+        * `28L W19-DUAL-GD` `shortcut_input` across ALL `M=1..6`
+        * Keeps `4L Q8 Dense` (`#353`: `m1_r4_qdot` prefers BF16 `0.83x`), `8L DSA`, and final
+          `hidden_states` (`#356`: keeps `CompiledMTPStaticBlocks` `W18-MTP-LASTROW` 100% armed!) in `bfloat16`.
+    - `2` (`2|all`): same as `1`, plus feeds `8L DSA` (`qkv_proj`/`wq_b`/`o_proj`) in native `float16`.
+    """
+    if _ENV_DATA is not None:
+        raw = _ENV_DATA.get(_ENV_K_FP16_NORM_FEED)
+        if raw is None:
+            return 0
+        v = raw.strip().lower()
+        if v in _FALSEY_BYTES:
+            return 0
+        if v in (b"2", b"all"):
+            return 2
+        return 1
+    raw_s = os.getenv("OMLX_M1MAX_FP16_NORM_FEED")
+    if raw_s is None:
+        return 0
+    v_s = raw_s.strip().lower()
+    if v_s in _FALSEY_ENV:
+        return 0
+    if v_s in ("2", "all"):
+        return 2
+    return 1
 
 
 def _env_flag_on(key: str, key_b: bytes) -> bool:
@@ -155,10 +190,10 @@ def _flatten_sink_item(item: Any, arrays: list[mx.array]) -> tuple[str, Any]:
         return ("tuple", tuple(_flatten_sink_item(x, arrays) for x in item))
     if isinstance(item, list):
         return ("list", tuple(_flatten_sink_item(x, arrays) for x in item))
-    if isinstance(item, dict):
-        return ("dict", tuple((k, _flatten_sink_item(v, arrays)) for k, v in item.items()))
     if isinstance(item, nn.Module):
         return ("wref", weakref.ref(item))
+    if isinstance(item, dict):
+        return ("dict", tuple((k, _flatten_sink_item(v, arrays)) for k, v in item.items()))
     return ("lit", item)
 
 
@@ -575,11 +610,55 @@ class CompiledDSASegmentRunner:
         pre_dsa_split: bool,
         next_dsa_split: bool,
         want_idx_q: bool,
+        fp16_mode: int = 0,
     ) -> tuple[mx.array, mx.array | None, mx.array | None, tuple[mx.array, ...] | None, bool]:
         wr1 = self.write_read1_fn
         wr2 = self.write_read2_fn
         wfin = self.write_final_fn
         wread2 = self.wide_read2_fn
+        st_dt = streams.dtype
+        seq_len_seg = int(streams.shape[1])
+        use_f16 = fp16_mode >= 1 and st_dt == mx.bfloat16
+        use_f16_dsa = fp16_mode >= 2 and st_dt == mx.bfloat16
+
+        def _mixer_dt(is_lin: bool) -> mx.Dtype | None:
+            if not use_f16:
+                return None
+            if is_lin:
+                # Wave 20 (`#367`): emit float16 into 32L Q4 GDP ONLY at M in (2, 3, 4) where wqkv_gate
+                # runs native-half `m1_h2c_*` (M=1,5 run `stock_bf16` -> 0 hidden astype dispatches!).
+                return mx.float16 if (2 <= seq_len_seg <= 4) else None
+            return mx.float16 if use_f16_dsa else None
+
+        def _ffn_dt(is_sc: bool) -> mx.Dtype | None:
+            # C25b: M=1 stays bfloat16 (0 PPL drift!); M=2..3 shared_w1+cr runs exact-FP32 m1_h2c_* on fp16!
+            # M>=4 & 4L Q8 dense_w1 stay bfloat16 (0 casts!).
+            return mx.float16 if (use_f16 and is_sc and 2 <= seq_len_seg <= 3) else None
+
+        def _sc_dt() -> mx.Dtype | None:
+            # C25b: M=1 stays bfloat16 (bit-identical PPL to C20!); M=2..6 W19-DUAL-GD takes native fp16!
+            return mx.float16 if (use_f16 and seq_len_seg >= 2) else None
+
+        def _call_wr1(st, upd, wl, rl, mf, r1, w1, eps, out_dt=None):
+            if upd.dtype != st_dt:
+                upd = upd.astype(st_dt)
+            if out_dt is not None:
+                return wr1(st, upd, wl, rl, mf, r1, w1, eps, out_dtype=out_dt)
+            return wr1(st, upd, wl, rl, mf, r1, w1, eps)
+
+        def _call_wr2(st, upd, wl, rl, mf, r1, w1, r2, w2, eps, o1_dt=None, o2_dt=None):
+            if upd.dtype != st_dt:
+                upd = upd.astype(st_dt)
+            if o1_dt is not None or o2_dt is not None:
+                return wr2(st, upd, wl, rl, mf, r1, w1, r2, w2, eps, out1_dtype=o1_dt, out2_dtype=o2_dt)
+            return wr2(st, upd, wl, rl, mf, r1, w1, r2, w2, eps)
+
+        def _call_wfin(st, upd, wl, rl, mf, r1, w1, eps, out_dt=None):
+            if upd.dtype != st_dt:
+                upd = upd.astype(st_dt)
+            if out_dt is not None:
+                return wfin(st, upd, wl, rl, mf, r1, w1, eps, out_dtype=out_dt)
+            return wfin(st, upd, wl, rl, mf, r1, w1, eps)
 
         def _maybe_exit_dsa(
             st: mx.array, mx_in: mx.array | None, sc_in: mx.array | None
@@ -619,6 +698,13 @@ class CompiledDSASegmentRunner:
                 pre_mixer_in = l0.attention_wide_residual.read_normed(streams, l0.input_layernorm)
                 pre_shortcut_in = None
 
+            if use_f16:
+                l0_m_dt = _mixer_dt(bool(getattr(l0, "is_linear_attention", False)))
+                if l0_m_dt is not None and pre_mixer_in.dtype != l0_m_dt:
+                    pre_mixer_in = pre_mixer_in.astype(l0_m_dt)
+                if pre_shortcut_in is not None and pre_shortcut_in.dtype != mx.float16:
+                    pre_shortcut_in = pre_shortcut_in.astype(mx.float16)
+
             if spec.pure_init:
                 return _maybe_exit_dsa(streams, pre_mixer_in, pre_shortcut_in)
 
@@ -632,7 +718,7 @@ class CompiledDSASegmentRunner:
                 else pre_dsa_input
             )
             if spec.pre_post_attn_has_mlp:
-                streams, ffn_in = wr1(
+                streams, ffn_in = _call_wr1(
                     streams,
                     pre_dsa_mixer_out,
                     dsa_layer.attention_wide_residual.write_logit,
@@ -641,6 +727,7 @@ class CompiledDSASegmentRunner:
                     dsa_layer.ffn_wide_residual.read_logit,
                     dsa_layer.post_attention_layernorm.weight,
                     dsa_layer.post_attention_layernorm.eps,
+                    out_dt=_ffn_dt(spec.pre_post_attn_is_shortcut_moe),
                 )
                 if spec.pre_post_attn_is_shortcut_moe:
                     assert pre_shortcut_in is not None
@@ -655,7 +742,7 @@ class CompiledDSASegmentRunner:
             if spec.gdp_layer_indices:
                 nxt = layers[spec.gdp_layer_indices[0]]
                 if spec.gdp_is_shortcut_moe[0]:
-                    streams, pre_mixer_in, pre_shortcut_in = wr2(
+                    streams, pre_mixer_in, pre_shortcut_in = _call_wr2(
                         streams,
                         end_update,
                         end_wr.write_logit,
@@ -666,9 +753,11 @@ class CompiledDSASegmentRunner:
                         nxt.mlp.shortcut_wide_residual.read_logit,
                         nxt.mlp.shortcut_norm.weight,
                         nxt.input_layernorm.eps,
+                        o1_dt=_mixer_dt(True),
+                        o2_dt=_sc_dt(),
                     )
                 else:
-                    streams, pre_mixer_in = wr1(
+                    streams, pre_mixer_in = _call_wr1(
                         streams,
                         end_update,
                         end_wr.write_logit,
@@ -677,10 +766,13 @@ class CompiledDSASegmentRunner:
                         nxt.attention_wide_residual.read_logit,
                         nxt.input_layernorm.weight,
                         nxt.input_layernorm.eps,
+                        out_dt=_mixer_dt(True),
                     )
                     pre_shortcut_in = None
             elif spec.has_final_readout:
-                final_out = wfin(
+                # `#356` item 4: keep final `hidden_states` in `bfloat16` so `CompiledMTPStaticBlocks`
+                # (`W18-MTP-LASTROW`) stays 100% armed while `lm_head` casts `h -> float16` at M=1,4,5!
+                final_out = _call_wfin(
                     streams,
                     end_update,
                     end_wr.write_logit,
@@ -689,12 +781,14 @@ class CompiledDSASegmentRunner:
                     readout.read_logit,
                     final_norm.weight,
                     final_norm.eps,
+                    out_dt=None,
                 )
                 return final_out, None, None, None, True
             elif spec.next_layer_idx is not None:
                 nxt = layers[spec.next_layer_idx]
+                nxt_lin = bool(getattr(nxt, "is_linear_attention", False))
                 if spec.next_is_shortcut_moe:
-                    streams, pre_mixer_in, pre_shortcut_in = wr2(
+                    streams, pre_mixer_in, pre_shortcut_in = _call_wr2(
                         streams,
                         end_update,
                         end_wr.write_logit,
@@ -705,9 +799,11 @@ class CompiledDSASegmentRunner:
                         nxt.mlp.shortcut_wide_residual.read_logit,
                         nxt.mlp.shortcut_norm.weight,
                         nxt.input_layernorm.eps,
+                        o1_dt=_mixer_dt(nxt_lin),
+                        o2_dt=_sc_dt(),
                     )
                 else:
-                    streams, pre_mixer_in = wr1(
+                    streams, pre_mixer_in = _call_wr1(
                         streams,
                         end_update,
                         end_wr.write_logit,
@@ -716,10 +812,13 @@ class CompiledDSASegmentRunner:
                         nxt.attention_wide_residual.read_logit,
                         nxt.input_layernorm.weight,
                         nxt.input_layernorm.eps,
+                        out_dt=_mixer_dt(nxt_lin),
                     )
                     pre_shortcut_in = None
                 return _maybe_exit_dsa(streams, pre_mixer_in, pre_shortcut_in)
             else:
+                if end_update.dtype != st_dt:
+                    end_update = end_update.astype(st_dt)
                 streams = end_wr.write(streams, end_update)
                 return streams, None, None, None, False
 
@@ -734,7 +833,7 @@ class CompiledDSASegmentRunner:
                 pre_mixer_in, mask=None, cache=l_cache, gdn_sink=local_sink
             )
             if spec.gdp_has_mlp[pos]:
-                streams, ffn_in = wr1(
+                streams, ffn_in = _call_wr1(
                     streams,
                     mixer_out,
                     layer.attention_wide_residual.write_logit,
@@ -743,6 +842,7 @@ class CompiledDSASegmentRunner:
                     layer.ffn_wide_residual.read_logit,
                     layer.post_attention_layernorm.weight,
                     layer.post_attention_layernorm.eps,
+                    out_dt=_ffn_dt(spec.gdp_is_shortcut_moe[pos]),
                 )
                 if spec.gdp_is_shortcut_moe[pos]:
                     assert pre_shortcut_in is not None
@@ -757,7 +857,7 @@ class CompiledDSASegmentRunner:
             if pos + 1 < n_gdp:
                 nxt = layers[spec.gdp_layer_indices[pos + 1]]
                 if spec.gdp_is_shortcut_moe[pos + 1]:
-                    streams, pre_mixer_in, pre_shortcut_in = wr2(
+                    streams, pre_mixer_in, pre_shortcut_in = _call_wr2(
                         streams,
                         end_update,
                         end_wr.write_logit,
@@ -768,9 +868,11 @@ class CompiledDSASegmentRunner:
                         nxt.mlp.shortcut_wide_residual.read_logit,
                         nxt.mlp.shortcut_norm.weight,
                         nxt.input_layernorm.eps,
+                        o1_dt=_mixer_dt(True),
+                        o2_dt=_sc_dt(),
                     )
                 else:
-                    streams, pre_mixer_in = wr1(
+                    streams, pre_mixer_in = _call_wr1(
                         streams,
                         end_update,
                         end_wr.write_logit,
@@ -779,10 +881,13 @@ class CompiledDSASegmentRunner:
                         nxt.attention_wide_residual.read_logit,
                         nxt.input_layernorm.weight,
                         nxt.input_layernorm.eps,
+                        out_dt=_mixer_dt(True),
                     )
                     pre_shortcut_in = None
             elif spec.has_final_readout:
-                final_out = wfin(
+                # `#356` item 4: keep final `hidden_states` in `bfloat16` so `CompiledMTPStaticBlocks`
+                # (`W18-MTP-LASTROW`) stays 100% armed while `lm_head` casts `h -> float16` at M=1,4,5!
+                final_out = _call_wfin(
                     streams,
                     end_update,
                     end_wr.write_logit,
@@ -791,12 +896,14 @@ class CompiledDSASegmentRunner:
                     readout.read_logit,
                     final_norm.weight,
                     final_norm.eps,
+                    out_dt=None,
                 )
                 return final_out, None, None, None, True
             elif spec.next_layer_idx is not None:
                 nxt = layers[spec.next_layer_idx]
+                nxt_lin = bool(getattr(nxt, "is_linear_attention", False))
                 if spec.next_is_shortcut_moe:
-                    streams, pre_mixer_in, pre_shortcut_in = wr2(
+                    streams, pre_mixer_in, pre_shortcut_in = _call_wr2(
                         streams,
                         end_update,
                         end_wr.write_logit,
@@ -807,9 +914,11 @@ class CompiledDSASegmentRunner:
                         nxt.mlp.shortcut_wide_residual.read_logit,
                         nxt.mlp.shortcut_norm.weight,
                         nxt.input_layernorm.eps,
+                        o1_dt=_mixer_dt(nxt_lin),
+                        o2_dt=_sc_dt(),
                     )
                 else:
-                    streams, pre_mixer_in = wr1(
+                    streams, pre_mixer_in = _call_wr1(
                         streams,
                         end_update,
                         end_wr.write_logit,
@@ -818,10 +927,13 @@ class CompiledDSASegmentRunner:
                         nxt.attention_wide_residual.read_logit,
                         nxt.input_layernorm.weight,
                         nxt.input_layernorm.eps,
+                        out_dt=_mixer_dt(nxt_lin),
                     )
                     pre_shortcut_in = None
                 return _maybe_exit_dsa(streams, pre_mixer_in, pre_shortcut_in)
             else:
+                if end_update.dtype != st_dt:
+                    end_update = end_update.astype(st_dt)
                 streams = end_wr.write(streams, end_update)
                 return streams, None, None, None, False
 
@@ -835,6 +947,7 @@ class CompiledDSASegmentRunner:
         next_dsa_split: bool,
         want_idx_q: bool,
         slot: _CompiledSlot,
+        fp16_mode: int = 0,
     ) -> Callable[..., tuple[mx.array, ...]]:
         runner_ref = weakref.ref(self)
         n_gdp = len(spec.gdp_layer_indices)
@@ -885,6 +998,7 @@ class CompiledDSASegmentRunner:
                 pre_dsa_split=pre_dsa_split,
                 next_dsa_split=next_dsa_split,
                 want_idx_q=want_idx_q,
+                fp16_mode=fp16_mode,
             )
 
             outs: list[mx.array] = [out0]
@@ -932,6 +1046,8 @@ class CompiledDSASegmentRunner:
         pre_dsa_split: bool,
         next_dsa_split: bool,
         want_idx_q: bool,
+        fp16_mode: int = 0,
+        lora_active: bool = False,
     ) -> tuple[mx.array, mx.array | None, mx.array | None, tuple[mx.array, ...] | None, bool]:
         seq_len = int(streams.shape[1])
         want_sink = gdn_sink is not None
@@ -954,6 +1070,7 @@ class CompiledDSASegmentRunner:
                 pre_dsa_split=pre_dsa_split,
                 next_dsa_split=next_dsa_split,
                 want_idx_q=want_idx_q,
+                fp16_mode=fp16_mode,
             )
 
         key = (
@@ -964,6 +1081,8 @@ class CompiledDSASegmentRunner:
             next_dsa_split,
             want_idx_q,
             streams.dtype,
+            fp16_mode,
+            lora_active,
         )
         slot = self._slots.get(key)
         if slot is None:
@@ -986,6 +1105,7 @@ class CompiledDSASegmentRunner:
                 pre_dsa_split=pre_dsa_split,
                 next_dsa_split=next_dsa_split,
                 want_idx_q=want_idx_q,
+                fp16_mode=fp16_mode,
             )
 
         # Stage 0 (Call #1): run uncompiled so lazy module caches materialize OUTSIDE tracer!
@@ -1005,9 +1125,10 @@ class CompiledDSASegmentRunner:
                 pre_dsa_split=pre_dsa_split,
                 next_dsa_split=next_dsa_split,
                 want_idx_q=want_idx_q,
+                fp16_mode=fp16_mode,
             )
             slot.fn = self._build_compiled_fn(
-                spec, want_sink, pre_dsa_split, next_dsa_split, want_idx_q, slot
+                spec, want_sink, pre_dsa_split, next_dsa_split, want_idx_q, slot, fp16_mode=fp16_mode
             )
             slot.state = 1
             return res
@@ -1052,6 +1173,7 @@ class CompiledDSASegmentRunner:
                 pre_dsa_split=pre_dsa_split,
                 next_dsa_split=next_dsa_split,
                 want_idx_q=want_idx_q,
+                fp16_mode=fp16_mode,
             )
 
         if slot.state == 1:
@@ -1104,6 +1226,8 @@ class CompiledDSASegmentRunner:
         fa_mask: Any | None = None,
         gdn_sink: list[Any] | None = None,
         prefill_backpressure: bool = False,
+        steering_controller: Any | None = None,
+        swift_lora_controller: Any | None = None,
     ) -> mx.array:
         layers, readout, final_norm = self._get_layers_and_readout()
         if not layers:
@@ -1135,6 +1259,8 @@ class CompiledDSASegmentRunner:
 
         use_dsa_split = self.dsa_compile_enabled and (fa_mask is None)
         seq_len = int(streams.shape[1])
+        fp16_mode = fp16_norm_feed_mode() if streams.dtype == mx.bfloat16 else 0
+        dsa_out_dt = mx.float16 if fp16_mode >= 2 else None
 
         shared_topk: mx.array | None = None
         pre_mixer_in: mx.array | None = None
@@ -1153,6 +1279,14 @@ class CompiledDSASegmentRunner:
                     and exit_idx is not None
                     and _predict_want_idx_q(layers[exit_idx], layer_caches[exit_idx], seq_len)
                 )
+                _seg_lora_active = False
+                if swift_lora_controller is not None and swift_lora_controller.enabled:
+                    _ll = swift_lora_controller.pack.config.layers
+                    if (
+                        (stage.pre_post_attn_layer_idx in _ll)
+                        or any(k in _ll for k in stage.gdp_layer_indices)
+                    ):
+                        _seg_lora_active = bool(swift_lora_controller.is_active(seq_len=seq_len))
                 out0, pre_mixer_in, pre_shortcut_in, pre_dsa_proj, is_final = self._run_static_segment(
                     stage,
                     layers,
@@ -1168,6 +1302,8 @@ class CompiledDSASegmentRunner:
                     pre_dsa_split=pre_split,
                     next_dsa_split=nxt_split,
                     want_idx_q=want_idx_q,
+                    fp16_mode=fp16_mode,
+                    lora_active=_seg_lora_active,
                 )
                 pre_dsa_input = None
                 pre_dsa_is_blhd = False
@@ -1176,6 +1312,15 @@ class CompiledDSASegmentRunner:
                 streams = out0
 
             elif isinstance(stage, DynamicAttnSpec):
+                if (
+                    steering_controller is not None
+                    and steering_controller.enabled
+                    and stage.layer_idx in steering_controller.bundle.vectors
+                    and steering_controller.current_alpha(seq_len=seq_len) != 0.0
+                ):
+                    streams = streams + steering_controller.delta_for_layer(
+                        stage.layer_idx, seq_len=seq_len, dtype=streams.dtype
+                    )
                 layer = layers[stage.layer_idx]
                 if pre_dsa_proj is not None:
                     self.dsa_split_calls += 1
@@ -1185,6 +1330,7 @@ class CompiledDSASegmentRunner:
                         cache=layer_caches[stage.layer_idx],
                         mask=fa_mask,
                         shared_topk_idx=shared_topk,
+                        out_dtype=dsa_out_dt,
                     )
                     pre_dsa_is_blhd = True
                     pre_dsa_proj = None
@@ -1482,6 +1628,8 @@ def run_wide_residual_layers_dsa_compiled(
     max_compile_m: int | None = None,
     require_gpu: bool = True,
     skinny_linear_fn: Optional[Callable[[mx.array, mx.array], mx.array]] = None,
+    steering_controller: Any | None = None,
+    swift_lora_controller: Any | None = None,
 ) -> mx.array:
     """Drop-in replacement for `run_wide_residual_layers_compiled` folding DSA pre/post ops into `mx.compile`."""
     if not layers:
@@ -1507,4 +1655,6 @@ def run_wide_residual_layers_dsa_compiled(
         fa_mask=fa_mask,
         gdn_sink=gdn_sink,
         prefill_backpressure=prefill_backpressure,
+        steering_controller=steering_controller,
+        swift_lora_controller=swift_lora_controller,
     )

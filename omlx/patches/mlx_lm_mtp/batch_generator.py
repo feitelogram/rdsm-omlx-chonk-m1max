@@ -225,7 +225,7 @@ def apply() -> bool:
                                 first_sent = False
                             return _mtp_next(self, state)
                     except _MtpStepFallback as exc:
-                        logger.debug("MTP next() fallback to standard step: %s", exc)
+                        logger.warning("MTP next() fallback to standard step: %s", exc, exc_info=True)
                         active = getattr(self, "_omlx_mtp_state", None)
                         if active is not None:
                             if not _reconcile_mtp_to_standard(self, active):
@@ -2353,6 +2353,68 @@ def _call_backbone_captured(
             plain = _call_backbone(model, inputs, cache)
         return (*plain, None)
     return _call_backbone_impl(model, inputs, cache, n_confirmed, capture_layer_ids)
+
+
+def _get_model_attr(model: Any, attr: str) -> Optional[Any]:
+    for cand in (
+        model,
+        getattr(model, "model", None),
+        getattr(model, "language_model", None),
+        getattr(getattr(model, "language_model", None), "model", None),
+        getattr(model, "_language_model", None),
+        getattr(getattr(model, "_language_model", None), "model", None),
+    ):
+        if cand is not None:
+            val = getattr(cand, attr, None)
+            if val is not None:
+                return val
+    return None
+
+
+def _get_steering_controller(model: Any) -> Optional[Any]:
+    return _get_model_attr(model, "_m1max_steering_controller")
+
+
+def _get_swift_lora_controller(model: Any) -> Optional[Any]:
+    return _get_model_attr(model, "_m1max_swift_lora_controller")
+
+
+def _sync_steering_from_batch(gen_batch: Any, procs: Any = None) -> None:
+    sc = _get_steering_controller(gen_batch.model)
+    lc = _get_swift_lora_controller(gen_batch.model)
+    ctrls = [c for c in (sc, lc) if c is not None and c.enabled]
+    if not ctrls:
+        return
+    if procs:
+        for p in procs:
+            if hasattr(p, "_loop_active") and hasattr(p, "_thinking_tokens"):
+                for c in ctrls:
+                    c.sync_from_processor(p)
+                return
+    # Standalone Track B / Track C (without Track A processor): derive exact [THINK]=34 / [/THINK]=35 span
+    toks = gen_batch.tokens[0] if getattr(gen_batch, "tokens", None) else None
+    if not toks:
+        for c in ctrls:
+            c.set_state(in_thinking=False, thinking_tokens=0, loop_pressure=0.0)
+        return
+    # Scan only generated tokens since last prompt boundary (bounded tail scan)
+    n_gen = int(gen_batch._num_tokens[0]) if getattr(gen_batch, "_num_tokens", None) else 0
+    if n_gen <= 0:
+        for c in ctrls:
+            c.set_state(in_thinking=False, thinking_tokens=0, loop_pressure=0.0)
+        return
+    tail = toks[-n_gen:]
+    in_t = False
+    t_cnt = 0
+    for tid in tail:
+        if tid == 34:
+            in_t = True
+        elif tid == 35:
+            in_t = False
+        elif in_t:
+            t_cnt += 1
+    for c in ctrls:
+        c.set_state(in_thinking=in_t, thinking_tokens=t_cnt, loop_pressure=0.0)
 
 
 def _call_backbone_impl(
@@ -5361,6 +5423,7 @@ def _run_verify_cycle_chain(
         deferred_procs = [p for p in procs or [] if p not in (verify_procs or [])]
 
         # --- backbone verify forward + single host sync ---
+        _sync_steering_from_batch(gen_batch, procs)
         t0 = time.perf_counter()
         if verify_result is None:
             with _verify_window(state.live_depth, k + 1):
@@ -6047,6 +6110,7 @@ def _run_verify_cycle_chain(
                 allow_inert_procs=True,
             )
         ):
+            _sync_steering_from_batch(gen_batch, procs)
             presubmit_next_verify(
                 gen_batch,
                 state,
@@ -6149,7 +6213,7 @@ def _chain_rollback(
             )
             return True
         except Exception as exc:
-            logger.debug("rollback_speculative_cache failed: %s", exc, exc_info=True)
+            logger.warning("rollback_speculative_cache failed: %s", exc, exc_info=True)
             return False
     # VLM adapters keep the rollback hook on the inner language model.
     rollback = None
@@ -6165,7 +6229,7 @@ def _chain_rollback(
         try:
             return bool(rollback(prompt_cache, accepted, num_drafts))
         except Exception as exc:
-            logger.debug("mtp_partial_rollback failed: %s", exc)
+            logger.warning("mtp_partial_rollback failed: %s", exc, exc_info=True)
             return False
     if accepted == 0 and num_drafts == 1:
         return _restore_or_trim_caches(prompt_cache)
@@ -6474,6 +6538,12 @@ def _emit_response(
             prompt_cache=prompt_cache,
             all_tokens=all_tokens,
         )
+        for _c_fin in (
+            _get_steering_controller(gen_batch.model),
+            _get_swift_lora_controller(gen_batch.model),
+        ):
+            if _c_fin is not None:
+                _c_fin.set_state(in_thinking=False, thinking_tokens=0, loop_pressure=0.0)
         if stats is not None:
             _log_mtp_stats(gen_batch.uids[0], stats, finish_reason, getattr(getattr(gen_batch, "_omlx_mtp_state", None), "controller", None))
         # Drop state *before* filter([]) so the patched_filter epilogue

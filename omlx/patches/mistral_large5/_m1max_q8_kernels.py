@@ -212,6 +212,76 @@ W18_TRUNK_DECODE_VARIANTS: tuple[str, ...] = (
     "m1_h2c_rx_v8_r4_s4",
     "m1_h2c_rx_v8_r8",
 )
+# Wave 21 (`W21-1` + `W21-PREDEQ-128B` + `W21-M8-MMA`):
+# - `W21-1` (`m1_h2c_rx_v16_*` / `m1_h2c_rx_v32_*`): 32-lane `uint2`/`uint4` `0x5800`/`0x4800`
+#   8-elem `x` sub-block GEMV (0 extra `wf` regs, 2x-4x fewer scale/bias loads & FP32 epilogues!).
+# - `W21-PREDEQ-128B` (`p16_r2_*`, `p16_r4_*`, `p8_r2_*`): Zero-barrier 16/8-lane `TG=256/128`
+#   128B-coalesced `r2`/`r4` pre-dequantized Q4+Q8 (`0x3C00` zero-sub / `u4h4` / exact FP32 `fpre`),
+#   <=44 regs even at M=5, zero `xsum`, zero `sr/br` inside M-loop, native `fp16` & `bf16`!
+# - `W21-M8-MMA` (`m8_n32_k64_z3c`, `m8_n32_k128_u4`): Skinny `BM=8` hardware `simdgroup_half8x8`
+#   with fused `crelu2`/`+add` & native `fp16` for M1 Max G13 `M=3..6` ALU ceiling!
+W21_RXW_DECODE_VARIANTS: tuple[str, ...] = (
+    "m1_h2c_rx_v16_r4",
+    "m1_h2c_rx_v16_r4_s4",
+    "m1_h2c_rx_v16_r8",
+    "m1_h2c_rx_v32_r4",
+    "m1_h2c_rx_v32_r4_s4",
+)
+# Wave 22 (`C26`): Pure-`bfloat16`-input, 100% exact-FP32-accum (`fpre`, <1e-5 FP32 err, 0 `hacc`,
+# 0 FP16 casts, 0 PPL drift!) `PREDEQ-128B` trunk & head kernels across ALL 6 NemoChonk shapes (M=1..5).
+# - `f_u4f4` exact-FP32 twins of every C25 G13 winner (`t128`, `p8_r2_u4`, `p16_r4`, `p8_r4_u4_t128`)
+# - `f_bfu4` Apple7/G13 native-`bf16` zero-swizzle `uint4`/`uint2` bit-shift unpack (`<< 16u` &
+#   `& 0xFFFF0000u`, bit-exact IEEE-754) + direct FP32 `fma` (-20% FP32 ALU ops, <=46 regs even at M=5!).
+C26_FPRE_DECODE_VARIANTS: tuple[str, ...] = (
+    "p16_r2_fpre",
+    "p16_r2_fpre_t128",
+    "p8_r2_u4_fpre",
+    "p8_r2_u4_fpre_t128",
+    "p16_r4_fpre",
+    "p16_r4_fpre_t128",
+    "p16_r4_u4_fpre",
+    "p8_r4_u4_fpre_t128",
+    "p16_r2_fpre_bfu4",
+    "p16_r2_fpre_t128_bfu4",
+    "p8_r2_u4_fpre_bfu4",
+    "p8_r2_u4_fpre_t128_bfu4",
+    "p16_r4_fpre_bfu4",
+    "p16_r4_fpre_t128_bfu4",
+)
+W21_PREDEQ_DECODE_VARIANTS: tuple[str, ...] = (
+    "p16_r2_hacc",
+    "p16_r2_hacc_t128",
+    "p16_r2_u4h4",
+    "p16_r2_fpre",
+    "p16_r4_hacc",
+    "p16_r4_u4_fpre",
+    "p8_r2_u4_hacc",
+    "p16_r2_fpre_t128",
+    "p8_r2_u4_fpre",
+    "p8_r2_u4_fpre_t128",
+    "p16_r4_fpre",
+    "p16_r4_fpre_t128",
+    "p8_r4_u4_fpre_t128",
+    "p16_r2_fpre_bfu4",
+    "p16_r2_fpre_t128_bfu4",
+    "p8_r2_u4_fpre_bfu4",
+    "p8_r2_u4_fpre_t128_bfu4",
+    "p16_r4_fpre_bfu4",
+    "p16_r4_fpre_t128_bfu4",
+)
+W21_M8_MMA_DECODE_VARIANTS: tuple[str, ...] = (
+    "m8_n32_k64_z3c",
+    "m8_n32_k128_u4",
+)
+W21_TRUNK_DECODE_VARIANTS: tuple[str, ...] = (
+    W21_RXW_DECODE_VARIANTS + W21_PREDEQ_DECODE_VARIANTS + W21_M8_MMA_DECODE_VARIANTS
+)
+NATIVE_F16_TRUNK_DECODE_VARIANTS: tuple[str, ...] = (
+    W16_TRUNK_DECODE_VARIANTS
+    + W17_TRUNK_DECODE_VARIANTS
+    + W18_TRUNK_DECODE_VARIANTS
+    + W21_TRUNK_DECODE_VARIANTS
+)
 # Wave 17 (`W17-SPARSE-COL`) zero-barrier `simd_ballot + ctz + simd_shuffle` column-major
 # activation-sparse `w2_col` decode variants (`4L Q8 dense_w2 [3072, 12288]`: 2.0-3.0x faster at
 # live 95B 51-73% ReLU^2 sparsity, 1.06-1.14x even at 0% sparsity, 0 extra RAM, 0 extra quant!).
@@ -222,6 +292,20 @@ W17_SPARSE_COL_VARIANTS: tuple[str, ...] = (
     "bal_b256_s8",
     "bal_b64_s4",
     "bal_b64_s8",
+)
+# Wave 19 (`W19-DENSE-W2-SPARSE`) high-occupancy 32-core M1 Max column-major sparse `w2_col`
+# variants (fixes W17's 12-24 TG 32-core starvation -> 48-96+ TGs, 2-way peeled `zl2`,
+# per-token 72.9% sparsity `tok_*` [1 dispatch, 4 acc regs] + union `Split-K` `bal_*_sk*`,
+# supporting BOTH `bfloat16` & native `float16` `h`!).
+W19_SPARSE_COL_VARIANTS: tuple[str, ...] = (
+    "tok_b128_s4_z2",
+    "tok_b128_s4_mm_z2",
+    "tok_b128_s8_z2",
+    "tok_b64_s4_z2",
+    "bal_b128_s4_sk2",
+    "bal_b128_s4_sk4",
+    "bal_b128_s8_sk2",
+    "bal_b64_s8_z2",
 )
 W17_COL_PREFILL_MMA_VARIANTS: tuple[str, ...] = (
     "m16n64_k32_col",
@@ -337,6 +421,20 @@ W18_HEAD_VARIANTS: tuple[str, ...] = (
     "m1_h2c_v8_r2",
     "m1_h2c_rx_v8_r4",
 )
+# Wave 21 (`W21-PREDEQ-128B`) direct FP32-logits `lm_head` variants (100 GB/s M4 = 1.04-1.05x vs
+# `r4_fpre_sp`, native `fp16`/`bf16`/`fp32`, and 1-to-1 `TG=256 r_tiles=1` fused `bmax_block_size=32`!):
+C26_FPRE_HEAD_VARIANTS: tuple[str, ...] = (
+    "p16_r2_fpre",
+    "p16_r2_fpre_bfu4",
+    "p16_r4_u4_fpre",
+)
+W21_HEAD_VARIANTS: tuple[str, ...] = (
+    "p16_r2_fpre",
+    "p16_r2_fpre_bfu4",
+    "p16_r2_u4h4",
+    "p16_r2_hacc",
+    "p16_r4_u4_fpre",
+)
 Q8_HEAD_W10_VARIANTS: tuple[str, ...] = (
     "tgx_bf",
     "tgx_qdot",
@@ -346,12 +444,12 @@ Q8_HEAD_W10_VARIANTS: tuple[str, ...] = (
     "r4_qdot",
     "mma_f32",
     "mma_h16",
-) + W13_HEAD_VARIANTS + W14_HEAD_VARIANTS + W15_HEAD_VARIANTS + W16_HEAD_VARIANTS + W17_HEAD_VARIANTS + W18_HEAD_VARIANTS
+) + W13_HEAD_VARIANTS + W14_HEAD_VARIANTS + W15_HEAD_VARIANTS + W16_HEAD_VARIANTS + W17_HEAD_VARIANTS + W18_HEAD_VARIANTS + W21_HEAD_VARIANTS
 # Optional per-M override map for `q8_decode_head` when `variant is None`.
 DEFAULT_Q8_HEAD_PER_M_VARIANTS: dict[int, str] = {
-    # Real M1 Max G13 C20 verified exact-FP32 sweep (max_err<2e-5, 338 GB/s, 0.00ms return_bmax=True overhead!):
-    2: "r4_fpre_sp",
-    3: "r4_fpre_sp",
+    # Real M1 Max G13 C16 verified exact-FP32 winners (`#263`, b4a1a047, max_err<2e-5, -92 MiB peak RAM):
+    # M=3: r4_qdot (2.59ms / 330 GB/s), M=4: r4_fpre_sp (2.662ms / 321 GB/s, 1.03x!), M=5: r4_fpre_sp (3.100ms / 1.02x!).
+    3: "r4_qdot",
     4: "r4_fpre_sp",
     5: "r4_fpre_sp",
 }
@@ -438,6 +536,11 @@ struct bf16x8 {
     metal::vec<bfloat, 4> hi;
 };
 
+struct h16x8 {
+    half4 lo;
+    half4 hi;
+};
+
 struct u8x8 {
     uchar4 q0;
     uchar4 q1;
@@ -486,6 +589,12 @@ inline bfloat apply_crelu2_bf16(float acc, float sc) {
     return bfloat(r * r);
 }
 
+// W19-FP16-NORM-FEED: 0-ULP BF16-rounded clamped_relu2 emitted directly as native half
+// (`clamped_relu2 in [0, sc^2=256]` is 100% representable in FP16 -> feeds shared_w2/dense_w2 with 0 casts!).
+inline half apply_crelu2_fp16(float acc, float sc) {
+    return half(float(apply_crelu2_bf16(acc, sc)));
+}
+
 // W18-HEAD-BMAX: IEEE-754 bitwise block-max reducer matching _MINP_STAGE1_SOURCE
 // bit-for-bit under Metal -ffast-math (no negative-inf literal):
 //   - NaN or +inf poisons block to canonical QNAN (0x7fc00000u) -> Stage-2 dense fallback
@@ -499,6 +608,21 @@ inline float q8_bmax_merge(float a, float b) {
     if (ab == 0xff800000u) return b;
     if (bb == 0xff800000u) return a;
     return (a > b) ? a : b;
+}
+
+// W21-1: Zero-overflow exact IEEE-FP16 magic-bias packed half2 centered unpack:
+// - Q4 `0x5800` = 128.0h (LSB=0.125h): exact 0.125*(q-8) in [-1.0, +0.875] -> 8x overflow headroom!
+// - Q8 `0x4800` = 8.0h (LSB=1/128): exact (q-128)/128 in [-1.0, +127/128] with 1 sub (0 mul)!
+inline void w21_unpack_q4_u32(uint32_t w0, thread half2* o) {
+    o[0] = as_type<half2>((w0 & 0x000F000Fu) | 0x58005800u) - half2(129.0h);
+    o[1] = as_type<half2>(((w0 >> 4) & 0x000F000Fu) | 0x58005800u) - half2(129.0h);
+    o[2] = as_type<half2>(((w0 >> 8) & 0x000F000Fu) | 0x58005800u) - half2(129.0h);
+    o[3] = as_type<half2>(((w0 >> 12) & 0x000F000Fu) | 0x58005800u) - half2(129.0h);
+}
+
+inline void w21_unpack_q8_u32(uint32_t w0, thread half2* o) {
+    o[0] = as_type<half2>((w0 & 0x00FF00FFu) | 0x48004800u) - half2(9.0h);
+    o[1] = as_type<half2>(((w0 >> 8) & 0x00FF00FFu) | 0x48004800u) - half2(9.0h);
 }
 """
 
@@ -1632,20 +1756,48 @@ _TEMPLATE_SW_LOG: tuple[list[tuple[str, int]], ...] = (
 )
 _EMPTY_TPL: list[Any] = []
 _OUT_DT_BF16: list[Any] = [mx.bfloat16]
+_OUT_DT_F16: list[Any] = [mx.float16]
 _OUT_DT_F32: list[Any] = [mx.float32]
 _OUT_DT_F32_2: list[Any] = [mx.float32, mx.float32]
 _OUT_DT_BF16_2: list[Any] = [mx.bfloat16, mx.bfloat16]
 _OUT_DT_BF16_F32: list[Any] = [mx.bfloat16, mx.float32]
+_VALID_X_DECODE_DTYPES = (_MX_BF16, _MX_F16)
 _TG_32 = (32, 1, 1)
 _TG_64 = (64, 1, 1)
 _TG_128 = (128, 1, 1)
 _TG_256 = (256, 1, 1)
-_W12_DISPATCH_CACHE: dict[tuple[int, str, str, int, int, int, Any], tuple[Any, Any, tuple[int, int, int], tuple[int, int, int], list[tuple[int, int]], list[Any]]] = {}
-_HEAD_W10_DISPATCH_CACHE: dict[tuple[str, int, int, int, bool, Any, int], tuple[Any, Any, tuple[int, int, int], tuple[int, int, int], list[tuple[int, int]]]] = {}
-_HEAD_BMAX_DISPATCH_CACHE: dict[tuple[str, int, int, int, bool, Any, int, int], tuple[Any, Any, tuple[int, int, int], tuple[int, int, int], list[tuple[int, int]]]] = {}
+_W12_DISPATCH_CACHE: dict[tuple[Any, ...], tuple[Any, Any, tuple[int, int, int], tuple[int, int, int], list[tuple[int, int]], list[Any]]] = {}
+_HEAD_W10_DISPATCH_CACHE: dict[tuple[Any, ...], tuple[Any, Any, tuple[int, int, int], tuple[int, int, int], list[tuple[int, int]]]] = {}
+_HEAD_BMAX_DISPATCH_CACHE: dict[tuple[Any, ...], tuple[Any, Any, tuple[int, int, int], tuple[int, int, int], list[tuple[int, int]]]] = {}
 _Q8_HEAD_PREDEQ_BMAX_SET: frozenset[str] = frozenset(
     ("r4_fpre_sp", "r4_hpre_sp", "r4_fpre", "r4_hpre", "r2_fpre", "r2_hpre", "r2_fpre_q4")
 )
+
+
+def _qmm_safe(
+    x: mx.array,
+    w: mx.array,
+    s: mx.array,
+    b: mx.array,
+    *,
+    transpose: bool = True,
+    group_size: int = Q8_GROUP_SIZE,
+    bits: int = Q8_BITS,
+    mode: str = "affine",
+) -> mx.array:
+    """Fallback `mx.quantized_matmul` that prevents silent FP32 promotion on W19 `float16` x + `bfloat16` scales."""
+    xq = x.astype(s.dtype) if (x.dtype == _MX_F16 and s.dtype == _MX_BF16) else x
+    return mx.quantized_matmul(
+        xq, w, scales=s, biases=b, transpose=transpose, group_size=group_size, bits=bits, mode=mode
+    )
+
+
+def _x_dtype_tag(dt: Any) -> str:
+    if dt == _MX_F16:
+        return "f16"
+    if dt == _MX_F32:
+        return "f32"
+    return "bf16"
 _W12_TRUNK_DECODE_SET: frozenset[str] = (
     frozenset(W12_TRUNK_DECODE_VARIANTS)
     | frozenset(W14_TRUNK_DECODE_VARIANTS)
@@ -1653,6 +1805,7 @@ _W12_TRUNK_DECODE_SET: frozenset[str] = (
     | frozenset(W16_TRUNK_DECODE_VARIANTS)
     | frozenset(W17_TRUNK_DECODE_VARIANTS)
     | frozenset(W18_TRUNK_DECODE_VARIANTS)
+    | frozenset(W21_TRUNK_DECODE_VARIANTS)
 )
 _W14_TRUNK_DECODE_SET: frozenset[str] = frozenset(W14_TRUNK_DECODE_VARIANTS)
 _W15_TRUNK_DECODE_SET: frozenset[str] = frozenset(W15_TRUNK_DECODE_VARIANTS)
@@ -1661,12 +1814,19 @@ _W16_TRUNK_DECODE_SET: frozenset[str] = (
     | frozenset(W17_TRUNK_DECODE_VARIANTS)
     | frozenset(W18_TRUNK_DECODE_VARIANTS)
 )
+_W21_RXW_DECODE_SET: frozenset[str] = frozenset(W21_RXW_DECODE_VARIANTS)
+_W21_PREDEQ_DECODE_SET: frozenset[str] = frozenset(W21_PREDEQ_DECODE_VARIANTS)
+_W21_M8_MMA_DECODE_SET: frozenset[str] = frozenset(W21_M8_MMA_DECODE_VARIANTS)
+_W21_TRUNK_DECODE_SET: frozenset[str] = frozenset(W21_TRUNK_DECODE_VARIANTS)
+_W21_HEAD_SET: frozenset[str] = frozenset(W21_HEAD_VARIANTS)
+_NATIVE_F16_TRUNK_DECODE_SET: frozenset[str] = _W16_TRUNK_DECODE_SET | _W21_TRUNK_DECODE_SET
 _W16_HEAD_SET: frozenset[str] = (
     frozenset(W16_HEAD_VARIANTS)
     | frozenset(W17_HEAD_VARIANTS)
     | frozenset(W18_HEAD_VARIANTS)
 )
-_W17_SPARSE_COL_SET: frozenset[str] = frozenset(W17_SPARSE_COL_VARIANTS)
+_W17_SPARSE_COL_SET: frozenset[str] = frozenset(W17_SPARSE_COL_VARIANTS) | frozenset(W19_SPARSE_COL_VARIANTS)
+_W19_SPARSE_COL_SET: frozenset[str] = frozenset(W19_SPARSE_COL_VARIANTS)
 _W17_COL_PREFILL_MMA_SET: frozenset[str] = frozenset(W17_COL_PREFILL_MMA_VARIANTS)
 _Q8_HEAD_W10_SET: frozenset[str] = frozenset(Q8_HEAD_W10_VARIANTS)
 
@@ -1930,6 +2090,11 @@ using namespace metal;
 struct bf16x8 {
     metal::vec<bfloat, 4> lo;
     metal::vec<bfloat, 4> hi;
+};
+
+struct h16x8 {
+    half4 lo;
+    half4 hi;
 };
 
 struct u8x16 {
@@ -2629,6 +2794,7 @@ def _make_q8_head_predeq_source(
     quarter_split: bool = False,
     bmax_block_size: int = 0,
     bmax_tg: int = 256,
+    x_dtype: str | None = None,
 ) -> str:
     """Wave 13 (`W13-GEMV`) zero-barrier 128B-coalesced FP32-logits `lm_head` with 1x pre-dequantized weights.
 
@@ -2687,10 +2853,19 @@ def _make_q8_head_predeq_source(
         return;
     }}"""
 
-    if x_is_fp32:
+    eff_x_dt = x_dtype if x_dtype is not None else ("f32" if x_is_fp32 else "bf16")
+    x_is_f32 = eff_x_dt == "f32"
+    x_is_f16 = eff_x_dt == "f16"
+    if x_is_f32:
         x_decl = "    const uint K4 = K64 * 16u;\n    const device float4* xv = (const device float4*)x;"
     elif r_row == 2 and quarter_split:
-        x_decl = "    const uint K4 = K64 * 16u;\n    const device metal::vec<bfloat, 4>* xv = (const device metal::vec<bfloat, 4>*)x;"
+        x_decl = (
+            "    const uint K4 = K64 * 16u;\n    const device half4* xv = (const device half4*)x;"
+            if x_is_f16
+            else "    const uint K4 = K64 * 16u;\n    const device metal::vec<bfloat, 4>* xv = (const device metal::vec<bfloat, 4>*)x;"
+        )
+    elif x_is_f16:
+        x_decl = "    const device h16x8* xv = (const device h16x8*)x;"
     else:
         x_decl = "    const device bf16x8* xv = (const device bf16x8*)x;"
 
@@ -2734,9 +2909,12 @@ def _make_q8_head_predeq_source(
                 deq = "\n".join(f"                const {vt} w{r} = fma({vt}(wq{r}.{qname}), s{r}, b{r});" for r in range(4))
                 ms = []
                 for m in range(m_val):
-                    if x_is_fp32:
+                    if x_is_f32:
                         xo = f"size_t(p * 2u + {h_idx}u)" if m == 0 else f"size_t({m}) * size_t(K4) + size_t(p * 2u + {h_idx}u)"
                         xl = f"const {vt} v = {vt}(xv[{xo}]);"
+                    elif x_is_f16:
+                        xo = "size_t(p)" if m == 0 else f"size_t({m}) * size_t(K8) + size_t(p)"
+                        xl = f"const {vt} v = {vt}(xv[{xo}].{xpart});"
                     else:
                         xo = "size_t(p)" if m == 0 else f"size_t({m}) * size_t(K8) + size_t(p)"
                         xl = f"const {vt} v = {vt}(float4(xv[{xo}].{xpart}));"
@@ -2758,9 +2936,12 @@ def _make_q8_head_predeq_source(
             return "\n".join(ls)
         m_list = []
         for m in range(m_val):
-            if x_is_fp32:
+            if x_is_f32:
                 xo = "size_t(p * 2u)" if m == 0 else f"size_t({m}) * size_t(K4) + size_t(p * 2u)"
                 xl = f"const {vt} v0 = {vt}(xv[{xo}]), v1 = {vt}(xv[{xo} + 1u]);"
+            elif x_is_f16:
+                xo = "size_t(p)" if m == 0 else f"size_t({m}) * size_t(K8) + size_t(p)"
+                xl = f"const h16x8 a = xv[{xo}]; const {vt} v0 = {vt}(a.lo), v1 = {vt}(a.hi);"
             else:
                 xo = "size_t(p)" if m == 0 else f"size_t({m}) * size_t(K8) + size_t(p)"
                 xl = f"const bf16x8 a = xv[{xo}]; const {vt} v0 = {vt}(float4(a.lo)), v1 = {vt}(float4(a.hi));"
@@ -2785,9 +2966,12 @@ def _make_q8_head_predeq_source(
                 const {vt} w1a = fma({vt}(wq1.{qa}), s1, b1), w1b = fma({vt}(wq1.{qb}), s1, b1);"""
                 ms = []
                 for m in range(m_val):
-                    if x_is_fp32:
+                    if x_is_f32:
                         xo = f"size_t(p * 4u + {h_idx * 2}u)" if m == 0 else f"size_t({m}) * size_t(K4) + size_t(p * 4u + {h_idx * 2}u)"
                         xl = f"const {vt} v0 = {vt}(xv[{xo}]), v1 = {vt}(xv[{xo} + 1u]);"
+                    elif x_is_f16:
+                        xo = f"size_t(p * 2u + {h_idx}u)" if m == 0 else f"size_t({m}) * size_t(K8) + size_t(p * 2u + {h_idx}u)"
+                        xl = f"const h16x8 a = xv[{xo}]; const {vt} v0 = {vt}(a.lo), v1 = {vt}(a.hi);"
                     else:
                         xo = f"size_t(p * 2u + {h_idx}u)" if m == 0 else f"size_t({m}) * size_t(K8) + size_t(p * 2u + {h_idx}u)"
                         xl = f"const bf16x8 a = xv[{xo}]; const {vt} v0 = {vt}(float4(a.lo)), v1 = {vt}(float4(a.hi));"
@@ -3202,8 +3386,9 @@ def _get_q8_head_w10_kernel(
     x_is_fp32: bool,
     bmax_block_size: int = 0,
     bmax_tg: int = 256,
+    x_dtype: str | None = None,
 ) -> Any:
-    x_tag = "f32" if x_is_fp32 else "bf16"
+    x_tag = x_dtype if x_dtype is not None else ("f32" if x_is_fp32 else "bf16")
     bm_tag = f"_bm{bmax_block_size}_t{bmax_tg}" if bmax_block_size > 0 else ""
     if variant in ("mma_f32", "mma_h16", "m8n32_k128"):
         name = f"m1max_q8_head_w10_{variant}_{x_tag}{bm_tag}"
@@ -3228,9 +3413,10 @@ def _get_q8_head_w10_kernel(
             m_val=m_val,
             r_row=r_row,
             use_half=use_half,
-            x_is_fp32=x_is_fp32,
+            x_is_fp32=(x_tag == "f32"),
             bmax_block_size=bmax_block_size,
             bmax_tg=bmax_tg,
+            x_dtype=x_tag,
         )
         header = _Q8_HEADER
     elif variant in ("r4_fpre_sp", "r4_hpre_sp"):
@@ -3238,10 +3424,11 @@ def _get_q8_head_w10_kernel(
             m_val=m_val,
             r_row=4,
             use_half=(variant == "r4_hpre_sp"),
-            x_is_fp32=x_is_fp32,
+            x_is_fp32=(x_tag == "f32"),
             half_split=True,
             bmax_block_size=bmax_block_size,
             bmax_tg=bmax_tg,
+            x_dtype=x_tag,
         )
         header = _Q8_HEADER
     elif variant == "r2_fpre_q4":
@@ -3249,10 +3436,11 @@ def _get_q8_head_w10_kernel(
             m_val=m_val,
             r_row=2,
             use_half=False,
-            x_is_fp32=x_is_fp32,
+            x_is_fp32=(x_tag == "f32"),
             quarter_split=True,
             bmax_block_size=bmax_block_size,
             bmax_tg=bmax_tg,
+            x_dtype=x_tag,
         )
         header = _Q8_HEADER
     elif variant == "m8n32_k128":
@@ -3319,10 +3507,12 @@ def _dispatch_q8_head_w10_bmax(
     m_rows = x_2d.shape[0]
     n_out = weight.shape[0]
     k_in = x_2d.shape[1]
-    x_is_fp32 = x_2d.dtype == _MX_F32
+    x_dt = x_2d.dtype
+    x_tag = _x_dtype_tag(x_dt)
     if x_2d.nbytes <= 64 or weight.nbytes <= 64 or scales.nbytes <= 64:
+        x_in = x_2d.astype(_MX_F32) if x_dt == _MX_F16 else x_2d
         out_2d = _dispatch_q8_metal(
-            x_2d, weight, scales, biases, out_mode="fp32", out_dtype=_MX_F32
+            x_in, weight, scales, biases, out_mode="fp32", out_dtype=_MX_F32
         )
         return out_2d, _compute_bmax_fallback(out_2d, bmax_block_size)
 
@@ -3338,7 +3528,7 @@ def _dispatch_q8_head_w10_bmax(
             and (n_out * (k_in >> 2)) < 0x7FFF_0000
             and kb >= 1
         ):
-            ckey = (variant, m_rows, n_out, kb, x_is_fp32, sc_dt, bmax_block_size, 0)
+            ckey = (variant, m_rows, n_out, kb, x_dt, sc_dt, bmax_block_size, 0)
             plan = _HEAD_BMAX_DISPATCH_CACHE.get(ckey)
             if plan is None:
                 vpt = force_vpt if force_vpt is not None else (16 if kb >= 2 else 8)
@@ -3349,7 +3539,8 @@ def _dispatch_q8_head_w10_bmax(
                     out_mode="fp32",
                     vpt=vpt,
                     u4_2h=False,
-                    x_is_fp32=x_is_fp32,
+                    x_is_fp32=(x_dt == _MX_F32),
+                    x_dtype=x_tag,
                     bmax_block_size=bmax_block_size,
                 )
                 n_blk = n_out // bmax_block_size
@@ -3374,6 +3565,52 @@ def _dispatch_q8_head_w10_bmax(
         # Arbitrary/odd N or small K fallback: still fused 1-dispatch via `r4_fpre_sp`!
         variant = "r4_fpre_sp"
 
+    if variant in _W21_HEAD_SET:
+        if _w21_can_dispatch(8, variant, n_out, k_in):
+            lanes, r_row, def_tg, _, _ = _w21_predeq_spec(variant)
+            # `r_row=2` keeps FULL `TG=256` even at `bmax_block_size=32` (`16*2=32`, r_tiles=1)!
+            # `r_row=4` shrinks to `TG=128` at `bmax_block_size=32` (`8*4=32`, r_tiles=1).
+            if bmax_block_size == 32 and r_row == 4:
+                bmax_tg = 128
+            elif threadgroup_size == 128:
+                bmax_tg = 128
+            else:
+                bmax_tg = def_tg
+            sc_dt = scales.dtype
+            ckey = (variant, m_rows, n_out, 1, x_dt, sc_dt, bmax_block_size, bmax_tg)
+            plan = _HEAD_BMAX_DISPATCH_CACHE.get(ckey)
+            if plan is None:
+                kernel = _get_w21_predeq_q_kernel(
+                    bits=8,
+                    m_val=m_rows,
+                    variant=variant,
+                    out_mode="fp32",
+                    x_dtype=x_tag,
+                    tg_size=bmax_tg,
+                    bmax_block_size=bmax_block_size,
+                )
+                n_blk = (n_out + bmax_block_size - 1) // bmax_block_size
+                tg_t = _TG_128 if bmax_tg == 128 else _TG_256
+                plan = (
+                    kernel,
+                    _TEMPLATE_T_META[sc_dt],
+                    (n_blk * bmax_tg, 1, 1),
+                    tg_t,
+                    [(m_rows, n_out), (m_rows, n_blk)],
+                )
+                _HEAD_BMAX_DISPATCH_CACHE[ckey] = plan
+            kernel, tpl, grid, tg_t, osh = plan
+            out_2d, bmax_2d = kernel(
+                inputs=[x_2d, weight, scales, biases],
+                template=tpl,
+                grid=grid,
+                threadgroup=tg_t,
+                output_shapes=osh,
+                output_dtypes=_OUT_DT_F32_2,
+            )
+            return out_2d, bmax_2d
+        variant = "r4_fpre_sp"
+
     if variant in _Q8_HEAD_PREDEQ_BMAX_SET:
         if bmax_block_size == 32:
             bmax_tg = 128
@@ -3382,15 +3619,16 @@ def _dispatch_q8_head_w10_bmax(
         else:
             bmax_tg = 256
         sc_dt = scales.dtype
-        ckey = (variant, m_rows, n_out, 0, x_is_fp32, sc_dt, bmax_block_size, bmax_tg)
+        ckey = (variant, m_rows, n_out, 0, x_dt, sc_dt, bmax_block_size, bmax_tg)
         plan = _HEAD_BMAX_DISPATCH_CACHE.get(ckey)
         if plan is None:
             kernel = _get_q8_head_w10_kernel(
                 variant=variant,
                 m_val=m_rows,
-                x_is_fp32=x_is_fp32,
+                x_is_fp32=(x_dt == _MX_F32),
                 bmax_block_size=bmax_block_size,
                 bmax_tg=bmax_tg,
+                x_dtype=x_tag,
             )
             n_blk = (n_out + bmax_block_size - 1) // bmax_block_size
             tg_t = _TG_128 if bmax_tg == 128 else _TG_256
@@ -3413,8 +3651,9 @@ def _dispatch_q8_head_w10_bmax(
         )
         return out_2d, bmax_2d
 
+    x_in = x_2d.astype(_MX_F32) if x_dt == _MX_F16 else x_2d
     out_2d = _dispatch_q8_head_w10(
-        x_2d, weight, scales, biases, variant=variant, threadgroup_size=threadgroup_size
+        x_in, weight, scales, biases, variant=variant, threadgroup_size=threadgroup_size
     )
     return out_2d, _compute_bmax_fallback(out_2d, bmax_block_size)
 
@@ -3431,10 +3670,13 @@ def _dispatch_q8_head_w10(
     m_rows = x_2d.shape[0]
     n_out = weight.shape[0]
     k_in = x_2d.shape[1]
-    x_is_fp32 = x_2d.dtype == _MX_F32
+    x_dt = x_2d.dtype
+    x_is_fp32 = x_dt == _MX_F32
+    x_tag = _x_dtype_tag(x_dt)
     if x_2d.nbytes <= 64 or weight.nbytes <= 64 or scales.nbytes <= 64:
+        x_in = x_2d.astype(_MX_F32) if x_dt == _MX_F16 else x_2d
         return _dispatch_q8_metal(
-            x_2d, weight, scales, biases, out_mode="fp32", out_dtype=_MX_F32
+            x_in, weight, scales, biases, out_mode="fp32", out_dtype=_MX_F32
         )
     if x_is_fp32 and variant.startswith("tgx_"):
         fallback_var = "u8x16_m" if variant == "tgx_bf" else "u8x16_g64"
@@ -3446,7 +3688,7 @@ def _dispatch_q8_head_w10(
     if variant in _W16_HEAD_SET:
         kb = _w16_k_bucket(k_in)
         sc_dt = scales.dtype
-        ckey = (variant, m_rows, n_out, kb, x_is_fp32, sc_dt, 0)
+        ckey = (variant, m_rows, n_out, kb, x_dt, sc_dt, 0)
         plan = _HEAD_W10_DISPATCH_CACHE.get(ckey)
         if plan is None:
             rpsg, nsg, _, _, force_vpt, _ = _w16_m1_spec(variant)
@@ -3454,13 +3696,15 @@ def _dispatch_q8_head_w10(
                 vpt = force_vpt if force_vpt is not None else (16 if kb >= 2 else 8)
                 kernel = _get_w16_m1_q_kernel(
                     bits=8, m_val=m_rows, variant=variant, out_mode="fp32",
-                    vpt=vpt, u4_2h=False, x_is_fp32=x_is_fp32,
+                    vpt=vpt, u4_2h=False, x_is_fp32=x_is_fp32, x_dtype=x_tag,
                 )
                 gy = (n_out // (rpsg * nsg)) * nsg
                 plan = (kernel, _TEMPLATE_T_META[sc_dt], (32, gy, 1), (32, nsg, 1), [(m_rows, n_out)])
             else:
-                fb_var = "r2_fpre" if rpsg == 2 else "r4_qdot"
-                kernel = _get_q8_head_w10_kernel(variant=fb_var, m_val=m_rows, x_is_fp32=x_is_fp32)
+                fb_var = "r2_fpre" if rpsg == 2 else "r4_fpre_sp"
+                kernel = _get_q8_head_w10_kernel(
+                    variant=fb_var, m_val=m_rows, x_is_fp32=x_is_fp32, x_dtype=x_tag
+                )
                 grid = (
                     _pad_grid_x(((n_out + 1) // 2) * 8, 128)
                     if rpsg == 2
@@ -3480,12 +3724,53 @@ def _dispatch_q8_head_w10(
             output_dtypes=_OUT_DT_F32,
         )
         return out_2d
+    if variant in _W21_HEAD_SET:
+        sc_dt = scales.dtype
+        can_w21 = _w21_can_dispatch(8, variant, n_out, k_in)
+        _, _, def_tg, _, _ = _w21_predeq_spec(variant)
+        eff_tg = def_tg if threadgroup_size is None else (128 if threadgroup_size == 128 else 256)
+        ckey = (variant, m_rows, n_out, 1 if can_w21 else 0, x_dt, sc_dt, eff_tg)
+        plan = _HEAD_W10_DISPATCH_CACHE.get(ckey)
+        if plan is None:
+            if can_w21:
+                lanes, r_row, _, _, _ = _w21_predeq_spec(variant)
+                kernel = _get_w21_predeq_q_kernel(
+                    bits=8, m_val=m_rows, variant=variant, out_mode="fp32", x_dtype=x_tag, tg_size=eff_tg
+                )
+                rows_per_tg = (eff_tg // lanes) * r_row
+                n_tgs = (n_out + rows_per_tg - 1) // rows_per_tg
+                tg_t = _TG_128 if eff_tg == 128 else _TG_256
+                plan = (kernel, _TEMPLATE_T_META[sc_dt], (n_tgs * eff_tg, 1, 1), tg_t, [(m_rows, n_out)])
+            else:
+                kernel = _get_q8_head_w10_kernel(
+                    variant="r4_fpre_sp", m_val=m_rows, x_is_fp32=x_is_fp32, x_dtype=x_tag
+                )
+                grid = (_pad_grid_x(((n_out + 3) // 4) * 16, 128), 1, 1)
+                plan = (kernel, _TEMPLATE_T_META[sc_dt], grid, _TG_128, [(m_rows, n_out)])
+            _HEAD_W10_DISPATCH_CACHE[ckey] = plan
+        kernel, tpl, grid, tg_t, osh = plan
+        (out_2d,) = kernel(
+            inputs=[x_2d, weight, scales, biases],
+            template=tpl,
+            grid=grid,
+            threadgroup=tg_t,
+            output_shapes=osh,
+            output_dtypes=_OUT_DT_F32,
+        )
+        return out_2d
+    if x_dt == _MX_F16 and variant not in _Q8_HEAD_PREDEQ_BMAX_SET:
+        x_2d = x_2d.astype(_MX_F32)
+        x_dt = _MX_F32
+        x_is_fp32 = True
+        x_tag = "f32"
     tg = 128 if (threadgroup_size is None or variant in ("mma_f32", "mma_h16", "m8n32_k128")) else threadgroup_size
     sc_dt = scales.dtype
-    ckey = (variant, m_rows, n_out, 0, x_is_fp32, sc_dt, tg)
+    ckey = (variant, m_rows, n_out, 0, x_dt, sc_dt, tg)
     plan = _HEAD_W10_DISPATCH_CACHE.get(ckey)
     if plan is None:
-        kernel = _get_q8_head_w10_kernel(variant=variant, m_val=m_rows, x_is_fp32=x_is_fp32)
+        kernel = _get_q8_head_w10_kernel(
+            variant=variant, m_val=m_rows, x_is_fp32=x_is_fp32, x_dtype=x_tag
+        )
         if variant in ("mma_f32", "mma_h16"):
             grid = (((n_out + 63) // 64) * 128, 1, 1)
             tpl = _TEMPLATE_T_META[sc_dt]
@@ -3684,7 +3969,11 @@ def q8_decode_head(
             eff_variant = route_map[m_rows]
 
     if x_2d.dtype not in (mx.bfloat16, mx.float16, mx.float32) or (
-        x_2d.dtype == mx.float16 and eff_variant not in ("wide_u1", "wide_u0", "wide_s4")
+        x_2d.dtype == mx.float16
+        and eff_variant not in _Q8_HEAD_PREDEQ_BMAX_SET
+        and eff_variant not in _W16_HEAD_SET
+        and eff_variant not in _W21_HEAD_SET
+        and eff_variant not in ("wide_u1", "wide_u0", "wide_s4")
     ):
         x_2d = x_2d.astype(mx.float32)
 
@@ -3780,6 +4069,11 @@ using namespace metal;
 struct bf16x8 {
     metal::vec<bfloat, 4> lo;
     metal::vec<bfloat, 4> hi;
+};
+
+struct h16x8 {
+    half4 lo;
+    half4 hi;
 };
 
 struct u8x8 {
@@ -5388,17 +5682,18 @@ def q8_prefill_mma(
 
     if (
         mx.default_device() != mx.gpu
-        or x.dtype != mx.bfloat16
+        or x.dtype not in _VALID_X_DECODE_DTYPES
         or mode != "affine"
         or not _is_supported_prefill_mma_q_gs64(weight, scales, biases, k_in, group_size, bits)
     ):
-        out = mx.quantized_matmul(
-            x, weight, scales=scales, biases=biases,
+        out = _qmm_safe(
+            x, weight, scales, biases,
             transpose=True, group_size=group_size, bits=bits, mode=mode,
         )
         return (out + bias) if bias is not None else out
 
-    x_2d = x if x.ndim == 2 else x.reshape(m_rows, k_in)
+    x_bf = x if x.dtype == _MX_BF16 else x.astype(_MX_BF16)
+    x_2d = x_bf if x_bf.ndim == 2 else x_bf.reshape(m_rows, k_in)
     out_2d = _dispatch_q8_prefill_mma(
         x_2d, weight, scales, biases, bits=bits, variant=variant, clamp_scale=None
     )
@@ -5417,6 +5712,7 @@ def q8_prefill_mma_crelu2(
     bits: int = Q8_BITS,
     mode: str = "affine",
     variant: str = DEFAULT_Q8_PREFILL_MMA_VARIANT,
+    out_dtype: Any = None,
 ) -> mx.array:
     """Wave 8 (`W8-P3`) fused TG-SRAM Q8/Q4 prefill MMA + register `clamped_relu2` epilogue.
 
@@ -5435,26 +5731,30 @@ def q8_prefill_mma_crelu2(
     m_rows = 1
     for d in lead_shape:
         m_rows *= d
+    eff_out_dt = out_dtype if out_dtype is not None else (_MX_BF16 if x.dtype == _MX_F16 else x.dtype)
     if m_rows == 0 or n_out == 0 or k_in == 0:
-        return mx.zeros(out_shape, dtype=x.dtype)
+        return mx.zeros(out_shape, dtype=eff_out_dt)
 
     if (
         mx.default_device() != mx.gpu
-        or x.dtype != mx.bfloat16
+        or x.dtype not in _VALID_X_DECODE_DTYPES
         or mode != "affine"
         or not _is_supported_prefill_mma_q_gs64(weight, scales, biases, k_in, group_size, bits)
     ):
-        proj = mx.quantized_matmul(
-            x, weight, scales=scales, biases=biases,
+        proj = _qmm_safe(
+            x, weight, scales, biases,
             transpose=True, group_size=group_size, bits=bits, mode=mode,
         )
-        return _clamped_relu2_fallback(proj, clamp_scale)
+        res = _clamped_relu2_fallback(proj, clamp_scale)
+        return res.astype(eff_out_dt) if res.dtype != eff_out_dt else res
 
-    x_2d = x if x.ndim == 2 else x.reshape(m_rows, k_in)
+    x_bf = x if x.dtype == _MX_BF16 else x.astype(_MX_BF16)
+    x_2d = x_bf if x_bf.ndim == 2 else x_bf.reshape(m_rows, k_in)
     out_2d = _dispatch_q8_prefill_mma(
         x_2d, weight, scales, biases, bits=bits, variant=variant, clamp_scale=clamp_scale
     )
-    return out_2d if x.ndim == 2 else out_2d.reshape(out_shape)
+    out = out_2d if x.ndim == 2 else out_2d.reshape(out_shape)
+    return out.astype(eff_out_dt) if out.dtype != eff_out_dt else out
 
 
 # ---------------------------------------------------------------------------
@@ -5483,7 +5783,7 @@ def g13_prefill_q8_matmul(
     rows = x.size // x.shape[-1] if (x.ndim >= 2 and x.shape[-1] > 0) else 0
     if (
         rows >= min_rows
-        and x.dtype == mx.bfloat16
+        and x.dtype in _VALID_X_DECODE_DTYPES
         and mode == "affine"
         and bits in (4, 6, 8)
         and mx.default_device() == mx.gpu
@@ -5501,7 +5801,8 @@ def g13_prefill_q8_matmul(
                 mode=mode,
                 variant=mma_variant,
             )
-        w = mx.depends(weight, x)
+        x_bf = x if x.dtype == _MX_BF16 else x.astype(_MX_BF16)
+        w = mx.depends(weight, x_bf)
         dense = mx.dequantize(
             w,
             scales,
@@ -5511,12 +5812,12 @@ def g13_prefill_q8_matmul(
             mode=mode,
             dtype=mx.bfloat16,
         )
-        return x @ dense.T
-    return mx.quantized_matmul(
+        return x_bf @ dense.T
+    return _qmm_safe(
         x,
         weight,
-        scales=scales,
-        biases=biases,
+        scales,
+        biases,
         transpose=True,
         group_size=group_size,
         bits=bits,
@@ -5545,8 +5846,8 @@ def _mlx_q8_matmul(
             mode="affine",
             min_rows=prefill_dequant_min_rows,
         )
-    return mx.quantized_matmul(
-        x, weight, scales=scales, biases=biases,
+    return _qmm_safe(
+        x, weight, scales, biases,
         transpose=True, group_size=group_size, bits=bits, mode="affine",
     )
 
@@ -5604,7 +5905,7 @@ def skinny_q8_gemv(
     if (
         variant in _W12_TRUNK_DECODE_SET
         and mx.default_device() == _MX_GPU
-        and x.dtype == _MX_BF16
+        and x.dtype in _VALID_X_DECODE_DTYPES
         and 1 <= m_rows <= MAX_SKINNY_Q8_M
         and not (m_rows == 1 and not force_custom_m1)
         and x.nbytes > 64
@@ -5711,7 +6012,7 @@ def q8_gemv_add(
         and group_size == Q8_GROUP_SIZE
         and bits in (4, 8)
         and (k_in & 63) == 0
-        and x.dtype == _MX_BF16
+        and x.dtype in _VALID_X_DECODE_DTYPES
         and residual.dtype == _MX_BF16
         and residual.shape == out_shape
         and weight.dtype == _MX_U32
@@ -5725,20 +6026,25 @@ def q8_gemv_add(
         and scales.nbytes > 64
         and mx.default_device() == _MX_GPU
     ):
-        kb = _w16_k_bucket(k_in) if variant in _W16_TRUNK_DECODE_SET else 0
-        plan = _W12_DISPATCH_CACHE.get((bits, variant, "bf16_add", m_rows, n_out, kb, scales.dtype))
-        if plan is None:
-            plan = _get_w12_multirow_q_plan(
-                bits=bits, variant=variant, out_mode="bf16_add",
-                m_rows=m_rows, n_out=n_out, k_in=k_in, scales_dtype=scales.dtype,
-            )
-        kernel, tpl, grid, tg, osh, odt = plan
         x_2d = x if nd == 2 else x.reshape(m_rows, k_in)
         r_2d = residual if residual.ndim == 2 else residual.reshape(m_rows, n_out)
-        (out_2d,) = kernel(
-            inputs=[x_2d, weight, scales, biases, r_2d],
-            template=tpl, grid=grid, threadgroup=tg, output_shapes=osh, output_dtypes=odt,
-        )
+        if x_2d.dtype == _MX_BF16:
+            kb = _w12_cache_kb(variant, bits, n_out, k_in)
+            plan = _W12_DISPATCH_CACHE.get((bits, variant, "bf16_add", m_rows, n_out, kb, scales.dtype, "bf16"))
+            if plan is None:
+                plan = _get_w12_multirow_q_plan(
+                    bits=bits, variant=variant, out_mode="bf16_add",
+                    m_rows=m_rows, n_out=n_out, k_in=k_in, scales_dtype=scales.dtype, x_dtype=_MX_BF16,
+                )
+            kernel, tpl, grid, tg, osh, odt = plan
+            (out_2d,) = kernel(
+                inputs=[x_2d, weight, scales, biases, r_2d],
+                template=tpl, grid=grid, threadgroup=tg, output_shapes=osh, output_dtypes=odt,
+            )
+        else:
+            out_2d = _dispatch_w12_multirow_q_metal(
+                x_2d, weight, scales, biases, bits=bits, variant=variant, out_mode="bf16_add", extra_inputs=[r_2d],
+            )
         return out_2d if nd == 2 else out_2d.reshape(out_shape)
 
     if (
@@ -5951,15 +6257,20 @@ def q8_gemv_crelu2(
     prefill_dequant_min_rows: int | None = None,
     prefill_mma_min_rows: int | None = None,
     prefill_mma_variant: str = DEFAULT_Q8_PREFILL_MMA_VARIANT,
+    out_dtype: Any = None,
 ) -> mx.array:
     """Fused affine Q8/Q4(gs=64) GEMV + tanh-clamped squared ReLU in registers (`M=1..8`).
 
     Targets `shared_experts.w1 [4096, 3072]` (28L, both Track 2A Q8 and Track 2B Q4!) &
     `dense_ffn.w1 [12288, 3072]` (4L). When `prefill_mma_min_rows` is set and
     `m_rows >= prefill_mma_min_rows`, dispatches directly to `W8-P3` `q8_prefill_mma_crelu2`.
+    Wave 19 (`W19-FP16-NORM-FEED`): accepts native `x.dtype == mx.float16` (0 `bf16->half`
+    shifts!) and optional `out_dtype=mx.float16` (0-cast FP16 handoff into `shared_w2`/`dense_w2`!).
     """
     if clamp_scale <= 0.0:
         raise ValueError(f"clamp_scale must be > 0, got {clamp_scale}")
+    if out_dtype is not None and out_dtype not in (_MX_BF16, _MX_F16):
+        raise ValueError(f"Unsupported out_dtype={out_dtype!r}; expected None, bfloat16, or float16")
     if weight.ndim != 2:
         raise ValueError(f"Expected 2D packed weight [N, K_words], got {weight.shape}")
     n_out = weight.shape[0]
@@ -5977,13 +6288,14 @@ def q8_gemv_crelu2(
         k_in = shp[-1]
         m_rows = _fast_m_rows(x)
         out_shape = (*shp[:-1], n_out)
+    eff_out_dt = out_dtype if out_dtype is not None else (_MX_BF16 if x.dtype == _MX_F16 else x.dtype)
     if m_rows == 0 or n_out == 0 or k_in == 0:
-        return mx.zeros(out_shape, dtype=x.dtype)
+        return mx.zeros(out_shape, dtype=eff_out_dt)
 
     if (
         prefill_mma_min_rows is not None
         and m_rows >= prefill_mma_min_rows
-        and x.dtype == _MX_BF16
+        and x.dtype in _VALID_X_DECODE_DTYPES
         and _is_supported_prefill_mma_q_gs64(weight, scales, biases, k_in, group_size, bits)
         and mx.default_device() == _MX_GPU
     ):
@@ -5996,6 +6308,7 @@ def q8_gemv_crelu2(
             group_size=group_size,
             bits=bits,
             variant=prefill_mma_variant,
+            out_dtype=eff_out_dt,
         )
 
     if (
@@ -6005,7 +6318,7 @@ def q8_gemv_crelu2(
         and group_size == Q8_GROUP_SIZE
         and bits in (4, 8)
         and (k_in & 63) == 0
-        and x.dtype == _MX_BF16
+        and x.dtype in _VALID_X_DECODE_DTYPES
         and weight.dtype == _MX_U32
         and weight.shape[1] == (k_in >> (3 if bits == 4 else 2))
         and scales.shape == (n_out, k_in >> 6)
@@ -6017,22 +6330,29 @@ def q8_gemv_crelu2(
         and scales.nbytes > 64
         and mx.default_device() == _MX_GPU
     ):
-        kb = _w16_k_bucket(k_in) if variant in _W16_TRUNK_DECODE_SET else 0
-        plan = _W12_DISPATCH_CACHE.get((bits, variant, "crelu2_bf16", m_rows, n_out, kb, scales.dtype))
-        if plan is None:
-            plan = _get_w12_multirow_q_plan(
-                bits=bits, variant=variant, out_mode="crelu2_bf16",
-                m_rows=m_rows, n_out=n_out, k_in=k_in, scales_dtype=scales.dtype,
-            )
-        kernel, tpl, grid, tg, osh, odt = plan
+        out_mode = "crelu2_fp16" if eff_out_dt == _MX_F16 else "crelu2_bf16"
         cs_arr = _Q8_F32_SCALAR_CACHE.get(clamp_scale)
         if cs_arr is None:
             cs_arr = _cached_f32_scalar(clamp_scale)
         x_2d = x if nd == 2 else x.reshape(m_rows, k_in)
-        (out_2d,) = kernel(
-            inputs=[x_2d, weight, scales, biases, cs_arr],
-            template=tpl, grid=grid, threadgroup=tg, output_shapes=osh, output_dtypes=odt,
-        )
+        if x_2d.dtype == _MX_BF16 and out_mode == "crelu2_bf16":
+            kb = _w12_cache_kb(variant, bits, n_out, k_in)
+            plan = _W12_DISPATCH_CACHE.get((bits, variant, "crelu2_bf16", m_rows, n_out, kb, scales.dtype, "bf16"))
+            if plan is None:
+                plan = _get_w12_multirow_q_plan(
+                    bits=bits, variant=variant, out_mode="crelu2_bf16",
+                    m_rows=m_rows, n_out=n_out, k_in=k_in, scales_dtype=scales.dtype, x_dtype=_MX_BF16,
+                )
+            kernel, tpl, grid, tg, osh, odt = plan
+            (out_2d,) = kernel(
+                inputs=[x_2d, weight, scales, biases, cs_arr],
+                template=tpl, grid=grid, threadgroup=tg, output_shapes=osh, output_dtypes=odt,
+            )
+        else:
+            out_2d = _dispatch_w12_multirow_q_metal(
+                x_2d, weight, scales, biases,
+                bits=bits, variant=variant, out_mode=out_mode, extra_inputs=[cs_arr],
+            )
         return out_2d if nd == 2 else out_2d.reshape(out_shape)
 
     if (
@@ -6051,7 +6371,8 @@ def q8_gemv_crelu2(
         out_2d = _dispatch_q4_crelu2_metal(
             x_2d, weight, scales, biases, clamp_scale, threadgroup_size=threadgroup_size
         )
-        return out_2d if nd == 2 else out_2d.reshape(out_shape)
+        out = out_2d if nd == 2 else out_2d.reshape(out_shape)
+        return out.astype(eff_out_dt) if out.dtype != eff_out_dt else out
 
     if (
         x.dtype != _MX_BF16
@@ -6065,7 +6386,8 @@ def q8_gemv_crelu2(
             group_size=group_size, bits=bits,
             prefill_dequant_min_rows=prefill_dequant_min_rows,
         )
-        return _clamped_relu2_fallback(proj, clamp_scale)
+        res = _clamped_relu2_fallback(proj, clamp_scale)
+        return res.astype(eff_out_dt) if res.dtype != eff_out_dt else res
 
     nd = x.ndim
     x_2d = x if nd == 2 else x.reshape(m_rows, k_in)
@@ -6081,7 +6403,8 @@ def q8_gemv_crelu2(
         threadgroup_size=threadgroup_size,
         variant=variant,
     )
-    return out_2d if nd == 2 else out_2d.reshape(out_shape)
+    out = out_2d if nd == 2 else out_2d.reshape(out_shape)
+    return out.astype(eff_out_dt) if out.dtype != eff_out_dt else out
 
 
 # ---------------------------------------------------------------------------
@@ -6628,16 +6951,19 @@ def _make_w16_m1_q_source(
     u4_2h: bool,
     x_is_fp32: bool = False,
     bmax_block_size: int = 0,
+    x_dtype: str | None = None,
 ) -> str:
-    """Build Wave 16.5/17 (`W16/W17-GEMV`) zero-branch 32-bit `int` 32-lane `m1_*` Q4/Q8(gs=64) GEMV kernel.
+    """Build Wave 16.5/17/18/19 (`W16..W19-GEMV`) zero-branch 32-bit `int` 32-lane `m1_*` Q4/Q8(gs=64) GEMV kernel.
 
     Instruction-for-instruction faithful to `omlx/patches/m1_verify_qmv.py`'s zero-spill Apple7 G13
     inner loop (zero conditional branches inside `for (int k)`, pure 32-bit `int` indexing, requiring
     8B/16B-aligned `x` and `N % (RPSG * NSG) == 0`, guaranteed by MLX's 256B allocator + Python guard).
+    Wave 19 (`W19-FP16-NORM-FEED`): supports native `x_dtype="f16"` (`half4` loads, 0 `bf16->half`
+    shifts inside the K-loop!) and `out_mode="crelu2_fp16"` (0-cast FP16 handoff into `shared_w2`/`dense_w2`!).
     """
     assert 1 <= m_val <= MAX_SKINNY_Q8_M
     assert bits in (4, 8) and vpt in (8, 16)
-    assert out_mode in ("bf16", "crelu2_bf16", "bf16_add", "fp32")
+    assert out_mode in ("bf16", "crelu2_bf16", "crelu2_fp16", "bf16_add", "fp32")
     rpsg, nsg, raw_mode, _, _, sched = _w16_m1_spec(variant)
     # W16.5 uncentered `qh16` stays FP32 on Q8 (0..255); W17 `qh16c` runs centered 2x FP16 ALU on BOTH Q4 & Q8;
     # W17 `qh16eo` runs zero-shuffle Even/Odd uchar4 unpack on Q4 (12x fewer unpack ops!) and centered `qh16c` on Q8!
@@ -6655,9 +6981,14 @@ def _make_w16_m1_q_source(
     block = (vpt * 2 if u4_2h else vpt) * 32
     pre_fma = mode in ("pf_f32", "pf_h16")
 
-    sc_decl = "    const float clamp_sc = clamp_scale[0];\n" if out_mode == "crelu2_bf16" else ""
-    x_t = "float" if x_is_fp32 else "bfloat"
-    xr_t = "float4" if x_is_fp32 else "metal::vec<bfloat, 4>"
+    eff_x_dt = x_dtype if x_dtype is not None else ("f32" if x_is_fp32 else "bf16")
+    sc_decl = "    const float clamp_sc = clamp_scale[0];\n" if out_mode in ("crelu2_bf16", "crelu2_fp16") else ""
+    if eff_x_dt == "f32":
+        x_t, xr_t = "float", "float4"
+    elif eff_x_dt == "f16":
+        x_t, xr_t = "half", "half4"
+    else:
+        x_t, xr_t = "bfloat", "metal::vec<bfloat, 4>"
 
     if mode in ("qh16c", "h2c", "h2c_rx") and bits == 8:
         sr_load = """                const float s0 = float(sc[r * Kg + g]);
@@ -6677,6 +7008,8 @@ def _make_w16_m1_q_source(
             return f"out[{idx}] = v;"
         if out_mode == "crelu2_bf16":
             return f"out[{idx}] = apply_crelu2_bf16(v, clamp_sc);"
+        if out_mode == "crelu2_fp16":
+            return f"out[{idx}] = apply_crelu2_fp16(v, clamp_sc);"
         if out_mode == "bf16_add":
             return f"out[{idx}] = bfloat(float(bfloat(v)) + float(residual[{idx}]));"
         return f"out[{idx}] = bfloat(v);"
@@ -7115,8 +7448,9 @@ def _get_w16_m1_q_kernel(
     u4_2h: bool,
     x_is_fp32: bool = False,
     bmax_block_size: int = 0,
+    x_dtype: str | None = None,
 ) -> Any:
-    x_tag = "f32" if x_is_fp32 else "bf16"
+    x_tag = x_dtype if x_dtype is not None else ("f32" if x_is_fp32 else "bf16")
     u4_tag = "_u4" if u4_2h else ""
     bm_tag = f"_bm{bmax_block_size}" if bmax_block_size > 0 else ""
     kname = f"m1max_w16_q{bits}_{variant}_{out_mode}_{x_tag}_v{vpt}{u4_tag}_m{m_val}{bm_tag}"
@@ -7140,7 +7474,7 @@ def _get_w16_m1_q_kernel(
         else:
             unpack_mode = "raw"
         in_names = ["x", "weight", "scales", "biases"]
-        if out_mode == "crelu2_bf16":
+        if out_mode in ("crelu2_bf16", "crelu2_fp16"):
             in_names.append("clamp_scale")
         elif out_mode == "bf16_add":
             in_names.append("residual")
@@ -7150,12 +7484,1242 @@ def _get_w16_m1_q_kernel(
             output_names=["out", "bmax"] if bmax_block_size > 0 else ["out"],
             source=_make_w16_m1_q_source(
                 bits=bits, m_val=m_val, variant=variant, out_mode=out_mode,
-                vpt=vpt, u4_2h=u4_2h, x_is_fp32=x_is_fp32,
-                bmax_block_size=bmax_block_size,
+                vpt=vpt, u4_2h=u4_2h, x_is_fp32=(x_tag == "f32"),
+                bmax_block_size=bmax_block_size, x_dtype=x_tag,
             ),
             header=_w16_m1_unpack_header(
                 bits=bits, vpt=sub_vpt, pre_fma=(mode in ("pf_f32", "pf_h16")), unpack_mode=unpack_mode
             ),
+        )
+        _Q8_KERNEL_CACHE[kname] = kernel
+    return kernel
+
+
+# ---------------------------------------------------------------------------
+# Wave 21 (`W21-1` + `W21-PREDEQ-128B` + `W21-M8-MMA`):
+#   1. `m1_h2c_rx_v16_*` / `m1_h2c_rx_v32_*`: 32-lane `uint2`/`uint4` 8-elem `x` sub-block GEMV
+#   2. `p16_r2_*` / `p16_r4_*` / `p8_r2_*`: Zero-barrier 128B-coalesced `TG=256/128` pre-dequant
+#      Q4+Q8 GEMV & FP32-logits `lm_head` (1-to-1 `TG=256 r_tiles=1` fused `bmax_block_size=32`!)
+#   3. `m8_n32_k64_z3c` / `m8_n32_k128_u4`: Skinny `BM=8` hardware `simdgroup_half8x8` (`M=1..8`)
+# ---------------------------------------------------------------------------
+def _w21_rxw_spec(variant: str) -> tuple[int, int, int, int, str]:
+    """Return `(vpt_q4, vpt_q8, rpsg, nsg, sched)` for `W21-1` `m1_h2c_rx_v16`/`v32` variants."""
+    specs: dict[str, tuple[int, int, int, int, str]] = {
+        "m1_h2c_rx_v16_r4":    (16, 16, 4, 2, "j_sub"),
+        "m1_h2c_rx_v16_r4_s4": (16, 16, 4, 4, "j_sub"),
+        "m1_h2c_rx_v16_r8":    (16, 16, 8, 2, "r_sub"),
+        "m1_h2c_rx_v32_r4":    (32, 16, 4, 2, "j_sub"),
+        "m1_h2c_rx_v32_r4_s4": (32, 16, 4, 4, "j_sub"),
+    }
+    return specs[variant]
+
+
+def _w21_predeq_spec(variant: str) -> tuple[int, int, int, int, str]:
+    """Return `(lanes, r_row, default_tg, w_vec, mode)` for `W21-PREDEQ-128B` & `C26-FPRE` variants."""
+    specs: dict[str, tuple[int, int, int, int, str]] = {
+        "p16_r2_hacc":            (16, 2, 256, 2, "h_acc"),
+        "p16_r2_hacc_t128":       (16, 2, 128, 2, "h_acc"),
+        "p16_r2_u4h4":            (16, 2, 256, 2, "h_u4h4"),
+        "p16_r2_fpre":            (16, 2, 256, 2, "f_u4f4"),
+        "p16_r4_hacc":            (16, 4, 256, 2, "h_acc"),
+        "p16_r4_u4_fpre":         (16, 4, 256, 4, "f_u4f4"),
+        "p8_r2_u4_hacc":          (8,  2, 256, 4, "h_acc"),
+        # C26 pure-bf16 exact-FP32 (`fpre`, 0 hacc, 0 casts, <1e-5 FP32 err) variants:
+        "p16_r2_fpre_t128":       (16, 2, 128, 2, "f_u4f4"),
+        "p8_r2_u4_fpre":          (8,  2, 256, 4, "f_u4f4"),
+        "p8_r2_u4_fpre_t128":     (8,  2, 128, 4, "f_u4f4"),
+        "p16_r4_fpre":            (16, 4, 256, 2, "f_u4f4"),
+        "p16_r4_fpre_t128":       (16, 4, 128, 2, "f_u4f4"),
+        "p8_r4_u4_fpre_t128":     (8,  4, 128, 4, "f_u4f4"),
+        "p16_r2_fpre_bfu4":       (16, 2, 256, 2, "f_bfu4"),
+        "p16_r2_fpre_t128_bfu4":  (16, 2, 128, 2, "f_bfu4"),
+        "p8_r2_u4_fpre_bfu4":     (8,  2, 256, 4, "f_bfu4"),
+        "p8_r2_u4_fpre_t128_bfu4": (8, 2, 128, 4, "f_bfu4"),
+        "p16_r4_fpre_bfu4":       (16, 4, 256, 2, "f_bfu4"),
+        "p16_r4_fpre_t128_bfu4":  (16, 4, 128, 2, "f_bfu4"),
+    }
+    return specs[variant]
+
+
+def _w21_m8_mma_spec(variant: str) -> tuple[int, int, int, int, str]:
+    """Return `(bn, bk, nsg, pad, unpack)` for `W21-M8-MMA` variants."""
+    specs: dict[str, tuple[int, int, int, int, str]] = {
+        "m8_n32_k64_z3c":  (32,  64, 2, 4, "z3c00"),
+        "m8_n32_k128_u4":  (32, 128, 2, 4, "u4h4"),
+    }
+    return specs[variant]
+
+
+def _w21_can_dispatch(bits: int, variant: str, n_out: int, k_in: int) -> bool:
+    kw = k_in >> (3 if bits == 4 else 2)
+    if (n_out * kw) >= 0x7FFF_0000:
+        return False
+    if variant in _W21_RXW_DECODE_SET:
+        vpt_q4, vpt_q8, rpsg, nsg, _ = _w21_rxw_spec(variant)
+        vpt = vpt_q4 if bits == 4 else vpt_q8
+        return (n_out % (rpsg * nsg)) == 0 and (k_in % (32 * vpt)) == 0
+    if variant in _W21_PREDEQ_DECODE_SET:
+        lanes, _, _, w_vec, _ = _w21_predeq_spec(variant)
+        vpt = w_vec * (8 if bits == 4 else 4)
+        return (k_in % (lanes * vpt)) == 0
+    if variant in _W21_M8_MMA_DECODE_SET:
+        _, bk, _, _, _ = _w21_m8_mma_spec(variant)
+        return (k_in % bk) == 0
+    return False
+
+
+def _w12_cache_kb(variant: str, bits: int, n_out: int, k_in: int) -> int:
+    if variant in _W16_TRUNK_DECODE_SET:
+        return _w16_k_bucket(k_in)
+    if variant in _W21_TRUNK_DECODE_SET:
+        return 1 if _w21_can_dispatch(bits, variant, n_out, k_in) else 0
+    return 0
+
+
+def _make_w21_rxw_q_source(
+    *,
+    bits: int,
+    m_val: int,
+    variant: str,
+    out_mode: str,
+    x_dtype: str,
+) -> str:
+    """Build Wave 21 (`W21-1`) 32-lane `uint2`/`uint4` `0x5800`/`0x4800` 8-elem `x` sub-block GEMV."""
+    assert 1 <= m_val <= MAX_SKINNY_Q8_M
+    assert bits in (4, 8)
+    assert out_mode in ("bf16", "crelu2_bf16", "crelu2_fp16", "bf16_add")
+    vpt_q4, vpt_q8, rpsg, nsg, sched = _w21_rxw_spec(variant)
+    vpt = vpt_q4 if bits == 4 else vpt_q8
+    n_words = (vpt * bits) // 32
+    assert n_words in (2, 4)
+    w_t = "uint2" if n_words == 2 else "uint4"
+    w_shift = 1 if n_words == 2 else 2
+    block = 32 * vpt
+    x_t = "half" if x_dtype == "f16" else "bfloat"
+    xr_t = "half4" if x_dtype == "f16" else "metal::vec<bfloat, 4>"
+    sc_decl = "    const float clamp_sc = clamp_scale[0];\n" if out_mode in ("crelu2_bf16", "crelu2_fp16") else ""
+    sr_scale = "8.0f" if bits == 4 else "128.0f"
+    br_bias = "8.0f" if bits == 4 else "128.0f"
+    w_per_u32 = 8 if bits == 4 else 4
+    bit_mask = 15 if bits == 4 else 255
+    bit_sh = 4 if bits == 4 else 8
+
+    def _st(idx: str) -> str:
+        if out_mode == "crelu2_bf16":
+            return f"out[{idx}] = apply_crelu2_bf16(v, clamp_sc);"
+        if out_mode == "crelu2_fp16":
+            return f"out[{idx}] = apply_crelu2_fp16(v, clamp_sc);"
+        if out_mode == "bf16_add":
+            return f"out[{idx}] = bfloat(float(bfloat(v)) + float(residual[{idx}]));"
+        return f"out[{idx}] = bfloat(v);"
+
+    unaligned = f"""    // Uniform Apple7 G13 16-byte alignment guard.
+    if (((reinterpret_cast<ulong>(x) | reinterpret_cast<ulong>(weight)) & 15ul) != 0ul) {{
+        const int Kw_u32 = weight_shape[1];
+        for (int r = 0; r < RPSG; ++r) {{
+            const int r_cur = out_row + r;
+            float acc_s[M];
+            for (int m = 0; m < M; ++m) acc_s[m] = 0.0f;
+            for (int p = int(simd_lid); p < Kw_u32; p += 32) {{
+                const uint word = weight[r_cur * Kw_u32 + p];
+                const int k0 = p * {w_per_u32};
+                const int g = k0 >> 6;
+                const float sf = float(scales[r_cur * Kg + g]);
+                const float bf = float(biases[r_cur * Kg + g]);
+                for (int j = 0; j < {w_per_u32}; ++j) {{
+                    const float wv_j = fma(float((word >> (j * {bit_sh})) & {bit_mask}u), sf, bf);
+                    for (int m = 0; m < M; ++m)
+                        acc_s[m] = fma(float(x[m * K + k0 + j]), wv_j, acc_s[m]);
+                }}
+            }}
+            for (int m = 0; m < M; ++m) {{
+                const float v = simd_sum(acc_s[m]);
+                if (simd_lid == 0u) {_st('m * N + r_cur')}
+            }}
+        }}
+        return;
+    }}"""
+
+    if sched == "j_sub":
+        if bits == 4:
+            j_body = f"""                half2 xp0[M], xp1[M], xp2[M], xp3[M];
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < M; ++m) {{
+                    const device {xr_t}* xr = (const device {xr_t}*)(xp + m * K + k + j * 8);
+                    const half4 x0 = half4(xr[0]), x1 = half4(xr[1]);
+                    xsum4[m] += x0 + x1;
+                    xp0[m] = half2(x0.x, x1.x);
+                    xp1[m] = half2(x0.y, x1.y);
+                    xp2[m] = half2(x0.z, x1.z);
+                    xp3[m] = half2(x0.w, x1.w);
+                }}
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < RPSG; ++r) {{
+                    half2 wf[4];
+                    w21_unpack_q4_u32(wq[r][j], wf);
+                    #pragma clang loop unroll(full)
+                    for (int m = 0; m < M; ++m) {{
+                        acc[m][r] = fma(xp0[m], wf[0], acc[m][r]);
+                        acc[m][r] = fma(xp1[m], wf[1], acc[m][r]);
+                        acc[m][r] = fma(xp2[m], wf[2], acc[m][r]);
+                        acc[m][r] = fma(xp3[m], wf[3], acc[m][r]);
+                    }}
+                }}"""
+        else:
+            j_body = f"""                half2 xp0[M], xp1[M];
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < M; ++m) {{
+                    const device {xr_t}* xr = (const device {xr_t}*)(xp + m * K + k + j * 4);
+                    const half4 xv = half4(xr[0]);
+                    xsum4[m] += xv;
+                    xp0[m] = half2(xv.x, xv.z);
+                    xp1[m] = half2(xv.y, xv.w);
+                }}
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < RPSG; ++r) {{
+                    half2 wf[2];
+                    w21_unpack_q8_u32(wq[r][j], wf);
+                    #pragma clang loop unroll(full)
+                    for (int m = 0; m < M; ++m) {{
+                        acc[m][r] = fma(xp0[m], wf[0], acc[m][r]);
+                        acc[m][r] = fma(xp1[m], wf[1], acc[m][r]);
+                    }}
+                }}"""
+        loop_body = f"""            const int g = (k + int(simd_lid) * VPT) >> 6;
+            const int kwv = k / VPT;
+            {w_t} wq[RPSG];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) wq[r] = wsv[r * Kwv + kwv];
+            half4 xsum4[M];
+            half2 acc[M][RPSG];
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) {{
+                xsum4[m] = half4(0.0h);
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < RPSG; ++r) acc[m][r] = half2(0.0h);
+            }}
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < {n_words}; ++j) {{
+{j_body}
+            }}
+            float xsum[M];
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) xsum[m] = float((xsum4[m].x + xsum4[m].y) + (xsum4[m].z + xsum4[m].w));
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+                const float s0 = float(sc[r * Kg + g]);
+                const float sr_v = s0 * {sr_scale};
+                const float br_v = fma({br_bias}, s0, float(bi[r * Kg + g]));
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < M; ++m)
+                    result[m][r] += sr_v * float(acc[m][r].x + acc[m][r].y) + br_v * xsum[m];
+            }}"""
+    else:
+        if bits == 4:
+            xr_sum = " + ".join(f"half4(xr[{i}])" for i in range(2 * n_words))
+            r_body = f"""                const {w_t} wq = wsv[r * Kwv + kwv];
+                const float s0 = float(sc[r * Kg + g]);
+                const float sr_v = s0 * {sr_scale};
+                const float br_v = fma({br_bias}, s0, float(bi[r * Kg + g]));
+                half2 a0[M], a1[M];
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < M; ++m) {{ a0[m] = half2(0.0h); a1[m] = half2(0.0h); }}
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < {n_words}; ++j) {{
+                    half2 wf[4];
+                    w21_unpack_q4_u32(wq[j], wf);
+                    #pragma clang loop unroll(full)
+                    for (int m = 0; m < M; ++m) {{
+                        const device {xr_t}* xr = (const device {xr_t}*)(xp + m * K + k + j * 8);
+                        const half4 x0 = half4(xr[0]), x1 = half4(xr[1]);
+                        a0[m] = fma(half2(x0.x, x1.x), wf[0], a0[m]);
+                        a1[m] = fma(half2(x0.y, x1.y), wf[1], a1[m]);
+                        a0[m] = fma(half2(x0.z, x1.z), wf[2], a0[m]);
+                        a1[m] = fma(half2(x0.w, x1.w), wf[3], a1[m]);
+                    }}
+                }}
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < M; ++m) {{
+                    const half2 as = a0[m] + a1[m];
+                    result[m][r] += sr_v * float(as.x + as.y) + br_v * xsum[m];
+                }}"""
+        else:
+            xr_sum = " + ".join(f"half4(xr[{i}])" for i in range(n_words))
+            r_body = f"""                const {w_t} wq = wsv[r * Kwv + kwv];
+                const float s0 = float(sc[r * Kg + g]);
+                const float sr_v = s0 * {sr_scale};
+                const float br_v = fma({br_bias}, s0, float(bi[r * Kg + g]));
+                half2 a0[M], a1[M];
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < M; ++m) {{ a0[m] = half2(0.0h); a1[m] = half2(0.0h); }}
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < {n_words}; ++j) {{
+                    half2 wf[2];
+                    w21_unpack_q8_u32(wq[j], wf);
+                    #pragma clang loop unroll(full)
+                    for (int m = 0; m < M; ++m) {{
+                        const device {xr_t}* xr = (const device {xr_t}*)(xp + m * K + k + j * 4);
+                        const half4 xv = half4(xr[0]);
+                        a0[m] = fma(half2(xv.x, xv.z), wf[0], a0[m]);
+                        a1[m] = fma(half2(xv.y, xv.w), wf[1], a1[m]);
+                    }}
+                }}
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < M; ++m) {{
+                    const half2 as = a0[m] + a1[m];
+                    result[m][r] += sr_v * float(as.x + as.y) + br_v * xsum[m];
+                }}"""
+        loop_body = f"""            const int g = (k + int(simd_lid) * VPT) >> 6;
+            const int kwv = k / VPT;
+            float xsum[M];
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) {{
+                const device {xr_t}* xr = (const device {xr_t}*)(xp + m * K + k);
+                const half4 xs = {xr_sum};
+                xsum[m] = float((xs.x + xs.y) + (xs.z + xs.w));
+            }}
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPSG; ++r) {{
+{r_body}
+            }}"""
+
+    return f"""
+    constexpr int M = {m_val}, RPSG = {rpsg}, NSG = {nsg}, VPT = {vpt}, BLOCK = {block};
+    const int K = x_shape[1], N = weight_shape[0], Kwv = weight_shape[1] >> {w_shift}, Kg = scales_shape[1];
+    const uint simd_gid = thread_position_in_threadgroup.y;
+    const uint simd_lid = thread_position_in_threadgroup.x;
+    const int out_row = int(threadgroup_position_in_grid.y) * (NSG * RPSG) + int(simd_gid) * RPSG;
+{sc_decl}
+{unaligned}
+    const device {w_t}* wsv = ((const device {w_t}*)weight) + out_row * Kwv + int(simd_lid);
+    const device T_META* sc = scales + out_row * Kg;
+    const device T_META* bi = biases + out_row * Kg;
+    const device {x_t}* xp = x + int(simd_lid) * VPT;
+
+    float result[M][RPSG];
+    #pragma clang loop unroll(full)
+    for (int m = 0; m < M; ++m)
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < RPSG; ++r) result[m][r] = 0.0f;
+
+    for (int k = 0; k < K; k += BLOCK) {{
+{loop_body}
+    }}
+
+    #pragma clang loop unroll(full)
+    for (int m = 0; m < M; ++m) {{
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < RPSG; ++r) {{
+            const float v = simd_sum(result[m][r]);
+            if (simd_lid == 0u) {_st('m * N + out_row + r')}
+        }}
+    }}
+    """
+
+
+def _make_w21_predeq_q_source(
+    *,
+    bits: int,
+    m_val: int,
+    variant: str,
+    out_mode: str,
+    x_dtype: str,
+    tg_size: int | None = None,
+    bmax_block_size: int = 0,
+) -> str:
+    """Build Wave 21 (`W21-PREDEQ-128B`) zero-barrier 128B-coalesced `r2`/`r4` pre-dequantized Q4/Q8 GEMV.
+
+    Ports `lm_head`'s `338 GB/s` M1 Max G13 `TG=256` 16-lane pre-dequantized engine to ALL Q4 & Q8
+    trunk linears (`p16_r2_*`, `p16_r4_*`, `p8_r2_*`) and upgrades `Q8 lm_head` itself with 1-to-1
+    `TG=256 r_tiles=1` fused `bmax_block_size=32` (<=44 regs even at M=5, zero `xsum`, zero `sr/br`
+    inside M-loop, uniform 16B alignment guard, odd-N safe).
+    """
+    assert 1 <= m_val <= MAX_SKINNY_Q8_M
+    assert bits in (4, 8)
+    assert out_mode in ("bf16", "crelu2_bf16", "crelu2_fp16", "bf16_add", "fp32")
+    lanes, r_row, def_tg, w_vec, mode = _w21_predeq_spec(variant)
+    eff_tg = def_tg if tg_size is None else tg_size
+    assert (eff_tg % lanes) == 0
+    groups_per_tg = eff_tg // lanes
+    tile_rows = groups_per_tg * r_row
+    vpt = w_vec * (8 if bits == 4 else 4)
+    block = lanes * vpt
+    _, _, red_fn = _q8_lane_params(lanes)
+    w_t = "uint2" if w_vec == 2 else "uint4"
+    shift_w = 1 if w_vec == 2 else 2
+    x_t = "float" if x_dtype == "f32" else ("half" if x_dtype == "f16" else "bfloat")
+    xr_t = "float4" if x_dtype == "f32" else ("half4" if x_dtype == "f16" else "metal::vec<bfloat, 4>")
+    sc_decl = "    const float clamp_sc = clamp_scale[0];\n" if out_mode in ("crelu2_bf16", "crelu2_fp16") else ""
+    w_per_u32 = 8 if bits == 4 else 4
+    bit_mask = 15 if bits == 4 else 255
+    bit_sh = 4 if bits == 4 else 8
+
+    def _st(idx: str) -> str:
+        if out_mode == "fp32":
+            return f"out[{idx}] = v;"
+        if out_mode == "crelu2_bf16":
+            return f"out[{idx}] = apply_crelu2_bf16(v, clamp_sc);"
+        if out_mode == "crelu2_fp16":
+            return f"out[{idx}] = apply_crelu2_fp16(v, clamp_sc);"
+        if out_mode == "bf16_add":
+            return f"out[{idx}] = bfloat(float(bfloat(v)) + float(residual[{idx}]));"
+        return f"out[{idx}] = bfloat(v);"
+
+    def _emit_k_body(edge: bool) -> str:
+        def _rw(r: int) -> str:
+            if r == 0:
+                return ""
+            return f" + dr{r} * Kw_v" if edge else f" + {r} * Kw_v"
+
+        def _rg(r: int) -> str:
+            if r == 0:
+                return ""
+            return f" + dr{r} * Kg" if edge else f" + {r} * Kg"
+
+        w_loads = "\n".join(
+            f"                const {w_t} wq{r} = wv[kw_v{_rw(r)}];"
+            for r in range(r_row)
+        )
+        if bits == 4:
+            if mode == "h_acc":
+                sb_loads = "\n".join(
+                    f"                const float sf{r} = float(sc[g{_rg(r)}]); const half2 sc{r} = half2(half(sf{r} * 16.0f)); const half2 bi{r} = half2(half(float(bi[g{_rg(r)}]) - sf{r} * 16.0f));"
+                    for r in range(r_row)
+                )
+                h_init = "                half " + ", ".join(f"h{r}_{m} = 0.0h" for r in range(r_row) for m in range(m_val)) + ";"
+                j_blocks = []
+                for j in range(w_vec):
+                    deq = []
+                    for r in range(r_row):
+                        deq.append(f"""                    const uint32_t u{r} = wq{r}[{j}];
+                    const half4 wa{r} = half4(fma(as_type<half2>(((u{r} << 6) & 0x03C003C0u) | 0x3C003C00u), sc{r}, bi{r}),
+                                              fma(as_type<half2>(((u{r} << 2) & 0x03C003C0u) | 0x3C003C00u), sc{r}, bi{r}));
+                    const half4 wb{r} = half4(fma(as_type<half2>(((u{r} >> 2) & 0x03C003C0u) | 0x3C003C00u), sc{r}, bi{r}),
+                                              fma(as_type<half2>(((u{r} >> 6) & 0x03C003C0u) | 0x3C003C00u), sc{r}, bi{r}));""")
+                    m_dots = []
+                    for m in range(m_val):
+                        m_dots.append(f"""                    {{
+                        const device {xr_t}* xr = (const device {xr_t}*)(xp + {m} * K + k + {j * 8});
+                        const half4 x0 = half4(xr[0]), x1 = half4(xr[1]);
+                        const half4 xa = half4(x0.x, x1.x, x0.y, x1.y);
+                        const half4 xb = half4(x0.z, x1.z, x0.w, x1.w);
+                        {' '.join(f'h{r}_{m} += dot(xa, wa{r}) + dot(xb, wb{r});' for r in range(r_row))}
+                    }}""")
+                    j_blocks.append("                {\n" + "\n".join(deq) + "\n" + "\n".join(m_dots) + "\n                }")
+                h_flush = "                " + " ".join(f"a{r}_{m} += float(h{r}_{m});" for r in range(r_row) for m in range(m_val))
+                return w_loads + "\n" + sb_loads + "\n" + h_init + "\n" + "\n".join(j_blocks) + "\n" + h_flush
+            if mode == "h_u4h4":
+                sb_loads = "\n".join(
+                    f"                const half4 sc{r} = half4(half(sc[g{_rg(r)}])), bi{r} = half4(half(bi[g{_rg(r)}]));"
+                    for r in range(r_row)
+                )
+                h_init = "                half " + ", ".join(f"h{r}_{m} = 0.0h" for r in range(r_row) for m in range(m_val)) + ";"
+                j_blocks = []
+                for j in range(w_vec):
+                    deq = []
+                    for r in range(r_row):
+                        deq.append(f"""                    const uchar4 b{r} = as_type<uchar4>(wq{r}[{j}]);
+                    const half4 we{r} = fma(half4(b{r} & uchar4(15)), sc{r}, bi{r});
+                    const half4 wo{r} = fma(half4(b{r} >> uchar4(4)), sc{r}, bi{r});""")
+                    m_dots = []
+                    for m in range(m_val):
+                        m_dots.append(f"""                    {{
+                        const device {xr_t}* xr = (const device {xr_t}*)(xp + {m} * K + k + {j * 8});
+                        const half4 x0 = half4(xr[0]), x1 = half4(xr[1]);
+                        const half4 xe = half4(x0.x, x0.z, x1.x, x1.z);
+                        const half4 xo = half4(x0.y, x0.w, x1.y, x1.w);
+                        {' '.join(f'h{r}_{m} += dot(xe, we{r}) + dot(xo, wo{r});' for r in range(r_row))}
+                    }}""")
+                    j_blocks.append("                {\n" + "\n".join(deq) + "\n" + "\n".join(m_dots) + "\n                }")
+                h_flush = "                " + " ".join(f"a{r}_{m} += float(h{r}_{m});" for r in range(r_row) for m in range(m_val))
+                return w_loads + "\n" + sb_loads + "\n" + h_init + "\n" + "\n".join(j_blocks) + "\n" + h_flush
+            if mode == "f_bfu4":
+                # C26 Apple7/G13 native-bf16 zero-swizzle 128-bit uint4 bit-shift unpack + direct FP32 FMA!
+                # Bit-exact IEEE-754: (xu << 16u) -> even 4 floats, (xu & 0xFFFF0000u) -> odd 4 floats.
+                # Identical FMA order for f16/f32 ensures 0-ULP bit-exact parity across bf16/f16/f32!
+                # Single-pass for (r_row==2, M<=2) (~28 regs, 1x x-load); even/odd split for M>=3 or r_row==4
+                # (keeps live weight regs to 4*r_row <= 16 floats -> <=46 regs even at M=5!).
+                sb_loads = "\n".join(
+                    f"                const float sc{r} = float(sc[g{_rg(r)}]), bi{r} = float(bi[g{_rg(r)}]);"
+                    for r in range(r_row)
+                )
+                j_blocks = []
+                if r_row == 2 and m_val <= 2:
+                    for j in range(w_vec):
+                        deq = "\n".join(
+                            f"                    const uchar4 b{r} = as_type<uchar4>(wq{r}[{j}]); "
+                            f"const float4 we{r} = fma(float4(b{r} & uchar4(15)), sc{r}, bi{r}); "
+                            f"const float4 wo{r} = fma(float4(b{r} >> uchar4(4)), sc{r}, bi{r});"
+                            for r in range(r_row)
+                        )
+                        m_dots = []
+                        for m in range(m_val):
+                            fma_ops = " ".join(
+                                f"a{r}_{m} = fma(xe.x, we{r}.x, a{r}_{m}); a{r}_{m} = fma(xo.x, wo{r}.x, a{r}_{m}); "
+                                f"a{r}_{m} = fma(xe.y, we{r}.y, a{r}_{m}); a{r}_{m} = fma(xo.y, wo{r}.y, a{r}_{m}); "
+                                f"a{r}_{m} = fma(xe.z, we{r}.z, a{r}_{m}); a{r}_{m} = fma(xo.z, wo{r}.z, a{r}_{m}); "
+                                f"a{r}_{m} = fma(xe.w, we{r}.w, a{r}_{m}); a{r}_{m} = fma(xo.w, wo{r}.w, a{r}_{m});"
+                                for r in range(r_row)
+                            )
+                            if x_dtype == "bf16":
+                                x_load = (
+                                    f"const uint4 xu = *(const device uint4*)(xp + {m} * K + k + {j * 8});\n"
+                                    f"                        const float4 xe = as_type<float4>(xu << 16u);\n"
+                                    f"                        const float4 xo = as_type<float4>(xu & 0xFFFF0000u);"
+                                )
+                            else:
+                                x_load = (
+                                    f"const device {xr_t}* xr = (const device {xr_t}*)(xp + {m} * K + k + {j * 8});\n"
+                                    f"                        const float4 x0 = float4(xr[0]), x1 = float4(xr[1]);\n"
+                                    f"                        const float4 xe = float4(x0.x, x0.z, x1.x, x1.z);\n"
+                                    f"                        const float4 xo = float4(x0.y, x0.w, x1.y, x1.w);"
+                                )
+                            m_dots.append(f"""                    {{
+                        {x_load}
+                        {fma_ops}
+                    }}""")
+                        j_blocks.append("                {\n" + deq + "\n" + "\n".join(m_dots) + "\n                }")
+                else:
+                    for j in range(w_vec):
+                        for mask_expr, x_bf_op, x_swiz in (
+                            ("b{r} & uchar4(15)", "as_type<float4>(xu << 16u)", "float4(x0.x, x0.z, x1.x, x1.z)"),
+                            ("b{r} >> uchar4(4)", "as_type<float4>(xu & 0xFFFF0000u)", "float4(x0.y, x0.w, x1.y, x1.w)"),
+                        ):
+                            deq = "\n".join(
+                                f"                    const uchar4 b{r} = as_type<uchar4>(wq{r}[{j}]); const float4 w{r} = fma(float4({mask_expr.format(r=r)}), sc{r}, bi{r});"
+                                for r in range(r_row)
+                            )
+                            m_dots = []
+                            for m in range(m_val):
+                                fma_ops = " ".join(
+                                    f"a{r}_{m} = fma(xv.x, w{r}.x, a{r}_{m}); a{r}_{m} = fma(xv.y, w{r}.y, a{r}_{m}); "
+                                    f"a{r}_{m} = fma(xv.z, w{r}.z, a{r}_{m}); a{r}_{m} = fma(xv.w, w{r}.w, a{r}_{m});"
+                                    for r in range(r_row)
+                                )
+                                if x_dtype == "bf16":
+                                    x_load = (
+                                        f"const uint4 xu = *(const device uint4*)(xp + {m} * K + k + {j * 8});\n"
+                                        f"                        const float4 xv = {x_bf_op};"
+                                    )
+                                else:
+                                    x_load = (
+                                        f"const device {xr_t}* xr = (const device {xr_t}*)(xp + {m} * K + k + {j * 8});\n"
+                                        f"                        const float4 x0 = float4(xr[0]), x1 = float4(xr[1]);\n"
+                                        f"                        const float4 xv = {x_swiz};"
+                                    )
+                                m_dots.append(f"""                    {{
+                        {x_load}
+                        {fma_ops}
+                    }}""")
+                            j_blocks.append("                {\n" + deq + "\n" + "\n".join(m_dots) + "\n                }")
+                return w_loads + "\n" + sb_loads + "\n" + "\n".join(j_blocks)
+            # f_u4f4 (exact FP32, or f_bfu4 non-bf16 fallback!)
+            sb_loads = "\n".join(
+                f"                const float sc{r} = float(sc[g{_rg(r)}]), bi{r} = float(bi[g{_rg(r)}]);"
+                for r in range(r_row)
+            )
+            j_blocks = []
+            for j in range(w_vec):
+                for mask_expr, x_swiz in (
+                    ("b{r} & uchar4(15)", "float4(x0.x, x0.z, x1.x, x1.z)"),
+                    ("b{r} >> uchar4(4)", "float4(x0.y, x0.w, x1.y, x1.w)"),
+                ):
+                    deq = "\n".join(
+                        f"                    const uchar4 b{r} = as_type<uchar4>(wq{r}[{j}]); const float4 w{r} = fma(float4({mask_expr.format(r=r)}), sc{r}, bi{r});"
+                        for r in range(r_row)
+                    )
+                    m_dots = []
+                    for m in range(m_val):
+                        m_dots.append(f"""                    {{
+                        const device {xr_t}* xr = (const device {xr_t}*)(xp + {m} * K + k + {j * 8});
+                        const float4 x0 = float4(xr[0]), x1 = float4(xr[1]);
+                        const float4 xv = {x_swiz};
+                        {' '.join(f'a{r}_{m} += dot(xv, w{r});' for r in range(r_row))}
+                    }}""")
+                    j_blocks.append("                {\n" + deq + "\n" + "\n".join(m_dots) + "\n                }")
+            return w_loads + "\n" + sb_loads + "\n" + "\n".join(j_blocks)
+        else:
+            if mode == "h_acc":
+                sb_loads = "\n".join(
+                    f"                const float sf{r} = float(sc[g{_rg(r)}]); const half2 sc{r} = half2(half(sf{r} * 128.0f)); const half2 bi{r} = half2(half(fma(128.0f, sf{r}, float(bi[g{_rg(r)}]))));"
+                    for r in range(r_row)
+                )
+                use_h = out_mode != "fp32"
+                h_init = ("                half " + ", ".join(f"h{r}_{m} = 0.0h" for r in range(r_row) for m in range(m_val)) + ";\n") if use_h else ""
+                j_blocks = []
+                for j in range(w_vec):
+                    deq = []
+                    for r in range(r_row):
+                        deq.append(f"""                    const uint32_t u{r} = wq{r}[{j}];
+                    const half4 w{r} = half4(fma(as_type<half2>((u{r} & 0x00FF00FFu) | 0x48004800u) - half2(9.0h), sc{r}, bi{r}),
+                                             fma(as_type<half2>(((u{r} >> 8) & 0x00FF00FFu) | 0x48004800u) - half2(9.0h), sc{r}, bi{r}));""")
+                    m_dots = []
+                    for m in range(m_val):
+                        upd = (
+                            ' '.join(f'h{r}_{m} += dot(xv, w{r});' for r in range(r_row))
+                            if use_h
+                            else ' '.join(f'a{r}_{m} += float(dot(xv, w{r}));' for r in range(r_row))
+                        )
+                        m_dots.append(f"""                    {{
+                        const half4 x0 = half4(*(const device {xr_t}*)(xp + {m} * K + k + {j * 4}));
+                        const half4 xv = half4(x0.x, x0.z, x0.y, x0.w);
+                        {upd}
+                    }}""")
+                    j_blocks.append("                {\n" + "\n".join(deq) + "\n" + "\n".join(m_dots) + "\n                }")
+                h_flush = ("\n                " + " ".join(f"a{r}_{m} += float(h{r}_{m});" for r in range(r_row) for m in range(m_val))) if use_h else ""
+                return w_loads + "\n" + sb_loads + "\n" + h_init + "\n".join(j_blocks) + h_flush
+            if mode == "h_u4h4":
+                sb_loads = "\n".join(
+                    f"                const half4 sc{r} = half4(half(sc[g{_rg(r)}])), bi{r} = half4(half(bi[g{_rg(r)}]));"
+                    for r in range(r_row)
+                )
+                use_h = out_mode != "fp32"
+                h_init = ("                half " + ", ".join(f"h{r}_{m} = 0.0h" for r in range(r_row) for m in range(m_val)) + ";\n") if use_h else ""
+                j_blocks = []
+                for j in range(w_vec):
+                    deq = "\n".join(
+                        f"                    const half4 w{r} = fma(half4(as_type<uchar4>(wq{r}[{j}])), sc{r}, bi{r});"
+                        for r in range(r_row)
+                    )
+                    m_dots = []
+                    for m in range(m_val):
+                        upd = (
+                            ' '.join(f'h{r}_{m} += dot(xv, w{r});' for r in range(r_row))
+                            if use_h
+                            else ' '.join(f'a{r}_{m} += float(dot(xv, w{r}));' for r in range(r_row))
+                        )
+                        m_dots.append(f"""                    {{
+                        const half4 xv = half4(*(const device {xr_t}*)(xp + {m} * K + k + {j * 4}));
+                        {upd}
+                    }}""")
+                    j_blocks.append("                {\n" + deq + "\n" + "\n".join(m_dots) + "\n                }")
+                h_flush = ("\n                " + " ".join(f"a{r}_{m} += float(h{r}_{m});" for r in range(r_row) for m in range(m_val))) if use_h else ""
+                return w_loads + "\n" + sb_loads + "\n" + h_init + "\n".join(j_blocks) + h_flush
+            if mode == "f_bfu4":
+                # C26 Apple7/G13 native-bf16 64-bit uint2 bit-shift unpack + direct FP32 FMA (-20% ALU ops!).
+                # Identical FMA order for f16/f32 ensures 0-ULP bit-exact parity across bf16/f16/f32!
+                sb_loads = "\n".join(
+                    f"                const float sc{r} = float(sc[g{_rg(r)}]), bi{r} = float(bi[g{_rg(r)}]);"
+                    for r in range(r_row)
+                )
+                j_blocks = []
+                for j in range(w_vec):
+                    deq = "\n".join(
+                        f"                    const float4 w{r} = fma(float4(as_type<uchar4>(wq{r}[{j}])), sc{r}, bi{r});"
+                        for r in range(r_row)
+                    )
+                    m_dots = []
+                    for m in range(m_val):
+                        fma_ops = " ".join(
+                            f"a{r}_{m} = fma(x0, w{r}.x, a{r}_{m}); a{r}_{m} = fma(x1, w{r}.y, a{r}_{m}); "
+                            f"a{r}_{m} = fma(x2, w{r}.z, a{r}_{m}); a{r}_{m} = fma(x3, w{r}.w, a{r}_{m});"
+                            for r in range(r_row)
+                        )
+                        if x_dtype == "bf16":
+                            x_load = (
+                                f"const uint2 xu = *(const device uint2*)(xp + {m} * K + k + {j * 4});\n"
+                                f"                        const float x0 = as_type<float>(xu.x << 16u);\n"
+                                f"                        const float x1 = as_type<float>(xu.x & 0xFFFF0000u);\n"
+                                f"                        const float x2 = as_type<float>(xu.y << 16u);\n"
+                                f"                        const float x3 = as_type<float>(xu.y & 0xFFFF0000u);"
+                            )
+                        else:
+                            x_load = (
+                                f"const float4 xv = float4(*(const device {xr_t}*)(xp + {m} * K + k + {j * 4}));\n"
+                                f"                        const float x0 = xv.x, x1 = xv.y, x2 = xv.z, x3 = xv.w;"
+                            )
+                        m_dots.append(f"""                    {{
+                        {x_load}
+                        {fma_ops}
+                    }}""")
+                    j_blocks.append("                {\n" + deq + "\n" + "\n".join(m_dots) + "\n                }")
+                return w_loads + "\n" + sb_loads + "\n" + "\n".join(j_blocks)
+            sb_loads = "\n".join(
+                f"                const float sc{r} = float(sc[g{_rg(r)}]), bi{r} = float(bi[g{_rg(r)}]);"
+                for r in range(r_row)
+            )
+            j_blocks = []
+            for j in range(w_vec):
+                deq = "\n".join(
+                    f"                    const float4 w{r} = fma(float4(as_type<uchar4>(wq{r}[{j}])), sc{r}, bi{r});"
+                    for r in range(r_row)
+                )
+                m_dots = []
+                for m in range(m_val):
+                    m_dots.append(f"""                    {{
+                        const float4 xv = float4(*(const device {xr_t}*)(xp + {m} * K + k + {j * 4}));
+                        {' '.join(f'a{r}_{m} += dot(xv, w{r});' for r in range(r_row))}
+                    }}""")
+                j_blocks.append("                {\n" + deq + "\n" + "\n".join(m_dots) + "\n                }")
+            return w_loads + "\n" + sb_loads + "\n" + "\n".join(j_blocks)
+
+    acc_decl = ", ".join(f"a{r}_{m} = 0.0f" for r in range(r_row) for m in range(m_val))
+    dr_decls = "\n".join(
+        f"            const int dr{r} = (out_row + {r} < N) ? {r} : 0;"
+        for r in range(1, r_row)
+    )
+    body_fast = _emit_k_body(False)
+    body_edge = _emit_k_body(True)
+
+    if bmax_block_size > 0:
+        assert out_mode == "fp32" and bits == 8
+        assert bmax_block_size in (32, 64, 128)
+        assert bmax_block_size >= tile_rows and (bmax_block_size % tile_rows) == 0
+        r_tiles = bmax_block_size // tile_rows
+        if r_tiles == 1:
+            rt_open = f"    {{\n        const int out_row = int(blk) * {bmax_block_size} + grp * {r_row};"
+            init_sg = "NEG_INF_F"
+            rt_close = "    }"
+        else:
+            rt_open = (
+                f"    #pragma clang loop unroll(disable)\n"
+                f"    for (int rt = 0; rt < {r_tiles}; ++rt) {{\n"
+                f"        const int out_row = int(blk) * {bmax_block_size} + rt * {tile_rows} + grp * {r_row};"
+            )
+            init_sg = "(rt == 0) ? NEG_INF_F : tg_bmax[m * G_TG + grp]"
+            rt_close = "    }"
+
+        red_bmax_lines = []
+        for m in range(m_val):
+            red_bmax_lines.append(f"            float sg_m{m} = (lane == 0) ? ({init_sg.replace('m *', f'{m} *')}) : NEG_INF_F;")
+            for r in range(r_row):
+                cond = f"if (out_row + {r} < N) " if r > 0 else ""
+                red_bmax_lines.append(
+                    f"            {{ const float v = {red_fn}(a{r}_{m}); if (lane == 0) {{ {cond}{{ out[{m} * N + out_row + {r}] = v; sg_m{m} = q8_bmax_merge(sg_m{m}, v); }} }} }}"
+                )
+            red_bmax_lines.append(f"            if (lane == 0) tg_bmax[{m} * G_TG + grp] = sg_m{m};")
+        else_bmax_lines = "\n".join(
+            f"            if (lane == 0) tg_bmax[{m} * G_TG + grp] = {init_sg.replace('m *', f'{m} *')};"
+            for m in range(m_val)
+        )
+        return f"""
+    constexpr int M = {m_val}, LANES = {lanes}, VPT = {vpt}, BLOCK = {block}, G_TG = {groups_per_tg};
+    const int K = x_shape[1], N = weight_shape[0], Kg = scales_shape[1];
+    const int Kw_v = weight_shape[1] >> {shift_w};
+    const int tid = int(thread_position_in_threadgroup.x);
+    const int lane = tid & (LANES - 1);
+    const int grp = tid / LANES;
+    const uint blk = threadgroup_position_in_grid.x;
+    const int n_blk = (N + {bmax_block_size - 1}) / {bmax_block_size};
+    const float NEG_INF_F = as_type<float>(0xff800000u);
+
+    threadgroup float tg_bmax[M * G_TG];
+    // Uniform Apple7 G13 16-byte alignment guard.
+    if (((reinterpret_cast<ulong>(x) | reinterpret_cast<ulong>(weight)) & 15ul) != 0ul) {{
+        const int Kw_u32 = weight_shape[1];
+{rt_open}
+            float sg_m[M];
+            for (int m = 0; m < M; ++m) sg_m[m] = (lane == 0) ? ({init_sg}) : NEG_INF_F;
+            for (int rr = 0; rr < {r_row}; ++rr) {{
+                const int r_cur = out_row + rr;
+                if (r_cur >= N) break;
+                float acc_s[M];
+                for (int m = 0; m < M; ++m) acc_s[m] = 0.0f;
+                for (int p = lane; p < Kw_u32; p += LANES) {{
+                    const uint word = weight[r_cur * Kw_u32 + p];
+                    const int k0 = p * 4;
+                    const int g = k0 >> 6;
+                    const float sf = float(scales[r_cur * Kg + g]);
+                    const float bf = float(biases[r_cur * Kg + g]);
+                    for (int j = 0; j < 4; ++j) {{
+                        const float wv_j = fma(float((word >> (j * 8)) & 255u), sf, bf);
+                        for (int m = 0; m < M; ++m)
+                            acc_s[m] = fma(float(x[m * K + k0 + j]), wv_j, acc_s[m]);
+                    }}
+                }}
+                for (int m = 0; m < M; ++m) {{
+                    const float v = {red_fn}(acc_s[m]);
+                    if (lane == 0) {{
+                        out[m * N + r_cur] = v;
+                        sg_m[m] = q8_bmax_merge(sg_m[m], v);
+                    }}
+                }}
+            }}
+            if (lane == 0) {{
+                for (int m = 0; m < M; ++m) tg_bmax[m * G_TG + grp] = sg_m[m];
+            }}
+{rt_close}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < M) {{
+            float bm = NEG_INF_F;
+            for (int g_i = 0; g_i < G_TG; ++g_i) bm = q8_bmax_merge(bm, tg_bmax[tid * G_TG + g_i]);
+            bmax[tid * n_blk + int(blk)] = bm;
+        }}
+        return;
+    }}
+
+    const device {x_t}* xp = x + lane * VPT;
+{rt_open}
+        if (out_row < N) {{
+            const device {w_t}* wv = ((const device {w_t}*)weight) + out_row * Kw_v + lane;
+            const device T_META* sc = scales + out_row * Kg;
+            const device T_META* bi = biases + out_row * Kg;
+            float {acc_decl};
+            if (out_row + {r_row} <= N) {{
+                for (int k = 0; k < K; k += BLOCK) {{
+                    const int g = (k + lane * VPT) >> 6;
+                    const int kw_v = k / VPT;
+{body_fast}
+                }}
+            }} else {{
+{dr_decls}
+                for (int k = 0; k < K; k += BLOCK) {{
+                    const int g = (k + lane * VPT) >> 6;
+                    const int kw_v = k / VPT;
+{body_edge}
+                }}
+            }}
+{chr(10).join(red_bmax_lines)}
+        }} else {{
+{else_bmax_lines}
+        }}
+{rt_close}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < M) {{
+        float bm = NEG_INF_F;
+        #pragma clang loop unroll(full)
+        for (int g_i = 0; g_i < G_TG; ++g_i) bm = q8_bmax_merge(bm, tg_bmax[tid * G_TG + g_i]);
+        bmax[tid * n_blk + int(blk)] = bm;
+    }}
+    """
+
+    red_stores = []
+    for m in range(m_val):
+        for r in range(r_row):
+            cond = f"if (out_row + {r} < N) " if r > 0 else ""
+            red_stores.append(f"    {{ const float v = {red_fn}(a{r}_{m}); if (lane == 0) {{ {cond}{_st(f'{m} * N + out_row + {r}')} }} }}")
+
+    return f"""
+    constexpr int M = {m_val}, LANES = {lanes}, VPT = {vpt}, BLOCK = {block}, G_TG = {groups_per_tg};
+    const int K = x_shape[1], N = weight_shape[0], Kg = scales_shape[1];
+    const int Kw_v = weight_shape[1] >> {shift_w};
+    const int tid = int(thread_position_in_threadgroup.x);
+    const int lane = tid & (LANES - 1);
+    const int grp = tid / LANES;
+    const int out_row = (int(threadgroup_position_in_grid.x) * G_TG + grp) * {r_row};
+    if (out_row >= N) return;
+{sc_decl}
+    // Uniform Apple7 G13 16-byte alignment guard.
+    if (((reinterpret_cast<ulong>(x) | reinterpret_cast<ulong>(weight)) & 15ul) != 0ul) {{
+        const int Kw_u32 = weight_shape[1];
+        for (int rr = 0; rr < {r_row}; ++rr) {{
+            const int r_cur = out_row + rr;
+            if (r_cur >= N) break;
+            float acc_s[M];
+            for (int m = 0; m < M; ++m) acc_s[m] = 0.0f;
+            for (int p = lane; p < Kw_u32; p += LANES) {{
+                const uint word = weight[r_cur * Kw_u32 + p];
+                const int k0 = p * {w_per_u32};
+                const int g = k0 >> 6;
+                const float sf = float(scales[r_cur * Kg + g]);
+                const float bf = float(biases[r_cur * Kg + g]);
+                for (int j = 0; j < {w_per_u32}; ++j) {{
+                    const float wv_j = fma(float((word >> (j * {bit_sh})) & {bit_mask}u), sf, bf);
+                    for (int m = 0; m < M; ++m)
+                        acc_s[m] = fma(float(x[m * K + k0 + j]), wv_j, acc_s[m]);
+                }}
+            }}
+            for (int m = 0; m < M; ++m) {{
+                const float v = {red_fn}(acc_s[m]);
+                if (lane == 0) {_st('m * N + r_cur')}
+            }}
+        }}
+        return;
+    }}
+
+    const device {w_t}* wv = ((const device {w_t}*)weight) + out_row * Kw_v + lane;
+    const device T_META* sc = scales + out_row * Kg;
+    const device T_META* bi = biases + out_row * Kg;
+    const device {x_t}* xp = x + lane * VPT;
+
+    float {acc_decl};
+    if (out_row + {r_row} <= N) {{
+        for (int k = 0; k < K; k += BLOCK) {{
+            const int g = (k + lane * VPT) >> 6;
+            const int kw_v = k / VPT;
+{body_fast}
+        }}
+    }} else {{
+{dr_decls}
+        for (int k = 0; k < K; k += BLOCK) {{
+            const int g = (k + lane * VPT) >> 6;
+            const int kw_v = k / VPT;
+{body_edge}
+        }}
+    }}
+
+{chr(10).join(red_stores)}
+    """
+
+
+def _make_w21_m8_mma_source(
+    *,
+    bits: int,
+    variant: str,
+    out_mode: str,
+    x_dtype: str,
+) -> str:
+    """Build Wave 21 (`W21-M8-MMA`) skinny `BM=8` hardware `simdgroup_half8x8` (`M=1..8`, native `fp16`/`bf16`)."""
+    assert bits in (4, 8)
+    assert out_mode in ("bf16", "crelu2_bf16", "crelu2_fp16", "bf16_add")
+    bn, bk, nsg, pad, unpack = _w21_m8_mma_spec(variant)
+    tg_threads = nsg * 32
+    tn = bn // (nsg * 8)
+    as_stride = bk + pad
+    bs_stride = bk + pad
+    as_elems = 8 * as_stride
+    bs_elems = bn * bs_stride
+    cs_stride = bn + 4
+    sram_u4 = (max((as_elems + bs_elems) * 2, 8 * cs_stride * 4) + 15) // 16
+    sc_decl = "    const float clamp_sc = clamp_scale[0];\n" if out_mode in ("crelu2_bf16", "crelu2_fp16") else ""
+    w_per_u32 = 8 if bits == 4 else 4
+    bit_mask = 15 if bits == 4 else 255
+    bit_sh = 4 if bits == 4 else 8
+
+    def _ep(e: str) -> str:
+        if out_mode == "crelu2_bf16":
+            return f"apply_crelu2_bf16({e}, clamp_sc)"
+        if out_mode == "crelu2_fp16":
+            return f"apply_crelu2_fp16({e}, clamp_sc)"
+        if out_mode == "bf16_add":
+            return f"bfloat(float(bfloat({e})) + float(residual[idx]))"
+        return f"bfloat({e})"
+
+    a_chunks_per_row = bk // 8
+    a_max_chunks = 8 * a_chunks_per_row
+    z_iters = (a_max_chunks + tg_threads - 1) // tg_threads
+
+    if x_dtype == "f16":
+        x_ld = """const device half4* xp4 = (const device half4*)(x + am * K + k + ak);
+                    const half4 x0 = xp4[0], x1 = xp4[1];"""
+    else:
+        x_ld = """const device metal::vec<bfloat, 4>* xp4 = (const device metal::vec<bfloat, 4>*)(x + am * K + k + ak);
+                    const half4 x0 = half4(float4(xp4[0])), x1 = half4(float4(xp4[1]));"""
+
+    if bits == 4 and unpack == "u4h4":
+        a_st = """threadgroup half4* ad4 = (threadgroup half4*)(As + am * AS_STRIDE + ak);
+                    ad4[0] = half4(x0.x, x0.z, x1.x, x1.z);
+                    ad4[1] = half4(x0.y, x0.w, x1.y, x1.w);"""
+    elif bits == 4:
+        a_st = """threadgroup half4* ad4 = (threadgroup half4*)(As + am * AS_STRIDE + ak);
+                    ad4[0] = half4(x0.x, x1.x, x0.y, x1.y);
+                    ad4[1] = half4(x0.z, x1.z, x0.w, x1.w);"""
+    elif bits == 8 and unpack == "u4h4":
+        a_st = """threadgroup half4* ad4 = (threadgroup half4*)(As + am * AS_STRIDE + ak);
+                    ad4[0] = x0;
+                    ad4[1] = x1;"""
+    else:
+        a_st = """threadgroup half4* ad4 = (threadgroup half4*)(As + am * AS_STRIDE + ak);
+                    ad4[0] = half4(x0.x, x0.z, x0.y, x0.w);
+                    ad4[1] = half4(x1.x, x1.z, x1.y, x1.w);"""
+
+    z_loops = []
+    for it in range(z_iters):
+        idx_e = "tid" if it == 0 else f"(tid + {it * tg_threads}u)"
+        z_loops.append(f"""    {{
+        const uint ai = {idx_e};
+        if (ai < {a_max_chunks}u) {{
+            const uint am = ai / {a_chunks_per_row}u;
+            if (am >= M) {{
+                const uint ak = (ai % {a_chunks_per_row}u) << 3;
+                threadgroup half4* ad4 = (threadgroup half4*)(As + am * AS_STRIDE + ak);
+                ad4[0] = half4(0.0h);
+                ad4[1] = half4(0.0h);
+            }}
+        }}
+    }}""")
+
+    a_loads = []
+    for it in range(z_iters):
+        idx_e = "tid" if it == 0 else f"(tid + {it * tg_threads}u)"
+        a_loads.append(f"""            {{
+                const uint ai = {idx_e};
+                if (ai < M * {a_chunks_per_row}u) {{
+                    const uint am = ai / {a_chunks_per_row}u;
+                    const uint ak = (ai % {a_chunks_per_row}u) << 3;
+                    {x_ld}
+                    {a_st}
+                }}
+            }}""")
+
+    if bits == 4:
+        b_chunks = bn * (bk // 32)
+        b_iters = b_chunks // tg_threads
+        b_cols = bk // 32
+        elem_c = 32
+        if unpack == "z3c00":
+            b_core = """                const uint4 wv = ((const device uint4*)(weight + gr * Kw + (k >> 3)))[bc];
+                const uint g = (k + bc * 32u) >> 6;
+                const float s0 = float(scales[gr * Kg + g]);
+                const float s16 = s0 * 16.0f;
+                const half2 sc2 = half2(half(s16));
+                const half2 bi2 = half2(half(float(biases[gr * Kg + g]) - s16));
+                threadgroup half4* bd = (threadgroup half4*)(Bs + br * BS_STRIDE + bc * 32u);
+                #pragma clang loop unroll(full)
+                for (int wj = 0; wj < 4; ++wj) {
+                    const uint32_t w0 = wv[wj];
+                    const half2 q0 = fma(as_type<half2>(((w0 << 6) & 0x03C003C0u) | 0x3C003C00u), sc2, bi2);
+                    const half2 q1 = fma(as_type<half2>(((w0 << 2) & 0x03C003C0u) | 0x3C003C00u), sc2, bi2);
+                    const half2 q2 = fma(as_type<half2>(((w0 >> 2) & 0x03C003C0u) | 0x3C003C00u), sc2, bi2);
+                    const half2 q3 = fma(as_type<half2>(((w0 >> 6) & 0x03C003C0u) | 0x3C003C00u), sc2, bi2);
+                    bd[2 * wj + 0] = half4(q0, q1);
+                    bd[2 * wj + 1] = half4(q2, q3);
+                }"""
+        else:
+            b_core = """                const uint4 wv = ((const device uint4*)(weight + gr * Kw + (k >> 3)))[bc];
+                const uint g = (k + bc * 32u) >> 6;
+                const half4 sc4 = half4(half(scales[gr * Kg + g]));
+                const half4 bi4 = half4(half(biases[gr * Kg + g]));
+                threadgroup half4* bd = (threadgroup half4*)(Bs + br * BS_STRIDE + bc * 32u);
+                #pragma clang loop unroll(full)
+                for (int wj = 0; wj < 4; ++wj) {
+                    const uchar4 b0 = as_type<uchar4>(wv[wj]);
+                    bd[2 * wj + 0] = fma(half4(b0 & uchar4(15)), sc4, bi4);
+                    bd[2 * wj + 1] = fma(half4(b0 >> uchar4(4)), sc4, bi4);
+                }"""
+        b_zero = "                threadgroup half4* bd = (threadgroup half4*)(Bs + br * BS_STRIDE + bc * 32u); for (int z = 0; z < 8; ++z) bd[z] = half4(0.0h);"
+    else:
+        b_chunks = bn * (bk // 16)
+        b_iters = b_chunks // tg_threads
+        b_cols = bk // 16
+        elem_c = 16
+        if unpack == "z3c00":
+            b_core = """                const uint4 wv = ((const device uint4*)(weight + gr * Kw + (k >> 2)))[bc];
+                const uint g = (k + bc * 16u) >> 6;
+                const float s0 = float(scales[gr * Kg + g]);
+                const float s256 = s0 * 256.0f;
+                const half2 sc2 = half2(half(s256));
+                const half2 bi2 = half2(half(float(biases[gr * Kg + g]) - s256));
+                threadgroup half4* bd = (threadgroup half4*)(Bs + br * BS_STRIDE + bc * 16u);
+                #pragma clang loop unroll(full)
+                for (int wj = 0; wj < 4; ++wj) {
+                    const uint32_t w0 = wv[wj];
+                    const half2 q0 = fma(as_type<half2>(((w0 << 2) & 0x03FC03FCu) | 0x3C003C00u), sc2, bi2);
+                    const half2 q1 = fma(as_type<half2>(((w0 >> 6) & 0x03FC03FCu) | 0x3C003C00u), sc2, bi2);
+                    bd[wj] = half4(q0, q1);
+                }"""
+        else:
+            b_core = """                const uint4 wv = ((const device uint4*)(weight + gr * Kw + (k >> 2)))[bc];
+                const uint g = (k + bc * 16u) >> 6;
+                const half4 sc4 = half4(half(scales[gr * Kg + g]));
+                const half4 bi4 = half4(half(biases[gr * Kg + g]));
+                threadgroup half4* bd = (threadgroup half4*)(Bs + br * BS_STRIDE + bc * 16u);
+                #pragma clang loop unroll(full)
+                for (int wj = 0; wj < 4; ++wj) {
+                    bd[wj] = fma(half4(as_type<uchar4>(wv[wj])), sc4, bi4);
+                }"""
+        b_zero = "                threadgroup half4* bd = (threadgroup half4*)(Bs + br * BS_STRIDE + bc * 16u); for (int z = 0; z < 4; ++z) bd[z] = half4(0.0h);"
+
+    def _emit_b(safe_n: bool) -> str:
+        lines = []
+        for it in range(b_iters):
+            idx_e = "tid" if it == 0 else f"(tid + {it * tg_threads}u)"
+            if safe_n:
+                inner = f"if (gr < N) {{\n{b_core}\n                }} else {{\n{b_zero}\n                }}"
+            else:
+                inner = b_core
+            lines.append(f"""            {{
+                const uint bi_idx = {idx_e};
+                const uint br = bi_idx / {b_cols}u;
+                const uint bc = bi_idx % {b_cols}u;
+                const uint gr = n0 + br;
+                {inner}
+            }}""")
+        return "\n".join(lines)
+
+    e_total = 8 * bn
+    e_iters = (e_total + tg_threads - 1) // tg_threads
+    e_loops = []
+    for it in range(e_iters):
+        idx_e = "tid" if it == 0 else f"(tid + {it * tg_threads}u)"
+        e_loops.append(f"""    {{
+        const uint ei = {idx_e};
+        if (ei < M * {bn}u) {{
+            const uint er = ei / {bn}u;
+            const uint ec = ei % {bn}u;
+            if (n0 + ec < N) {{
+                const uint idx = er * N + n0 + ec;
+                const float val = Cs[er * CS_STRIDE + ec];
+                out[idx] = {_ep('val')};
+            }}
+        }}
+    }}""")
+
+    return f"""
+    constexpr uint BN = {bn}u, BK = {bk}u, AS_STRIDE = {as_stride}u, BS_STRIDE = {bs_stride}u, CS_STRIDE = {cs_stride}u;
+    const uint M = x_shape[0], K = x_shape[1], N = weight_shape[0], Kw = weight_shape[1], Kg = scales_shape[1];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = tid >> 5;
+    const uint n0 = threadgroup_position_in_grid.x * BN;
+{sc_decl}
+    // Uniform Apple7 G13 16-byte alignment guard.
+    if (((reinterpret_cast<ulong>(x) | reinterpret_cast<ulong>(weight)) & 15ul) != 0ul) {{
+        for (uint ei = tid; ei < M * BN; ei += {tg_threads}u) {{
+            const uint er = ei / BN;
+            const uint ec = ei % BN;
+            const uint gr = n0 + ec;
+            if (gr < N) {{
+                float acc_s = 0.0f;
+                for (uint p = 0u; p < Kw; ++p) {{
+                    const uint word = weight[gr * Kw + p];
+                    const uint k0 = p * {w_per_u32}u;
+                    const uint g = k0 >> 6;
+                    const float sf = float(scales[gr * Kg + g]);
+                    const float bf = float(biases[gr * Kg + g]);
+                    for (uint j = 0u; j < {w_per_u32}u; ++j) {{
+                        const float wv_j = fma(float((word >> (j * {bit_sh}u)) & {bit_mask}u), sf, bf);
+                        acc_s = fma(float(x[er * K + k0 + j]), wv_j, acc_s);
+                    }}
+                }}
+                const uint idx = er * N + gr;
+                out[idx] = {_ep('acc_s')};
+            }}
+        }}
+        return;
+    }}
+
+    threadgroup uint4 sram[{sram_u4}];
+    threadgroup half* As = (threadgroup half*)sram;
+    threadgroup half* Bs = As + {as_elems}u;
+    threadgroup float* Cs = (threadgroup float*)sram;
+
+    simdgroup_float8x8 acc[{tn}];
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < {tn}; ++j) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+{chr(10).join(z_loops)}
+
+    if (n0 + BN <= N) {{
+        for (uint k = 0u; k < K; k += BK) {{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+{chr(10).join(a_loads)}
+{_emit_b(False)}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < BK; kk += 8u) {{
+                simdgroup_half8x8 a_frag;
+                simdgroup_load(a_frag, As + kk, AS_STRIDE);
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < {tn}; ++j) {{
+                    simdgroup_half8x8 b_frag;
+                    simdgroup_load(b_frag, Bs + (sg * {tn * 8}u + uint(j * 8)) * BS_STRIDE + kk, BS_STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc[j], a_frag, b_frag, acc[j]);
+                }}
+            }}
+        }}
+    }} else {{
+        for (uint k = 0u; k < K; k += BK) {{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+{chr(10).join(a_loads)}
+{_emit_b(True)}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < BK; kk += 8u) {{
+                simdgroup_half8x8 a_frag;
+                simdgroup_load(a_frag, As + kk, AS_STRIDE);
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < {tn}; ++j) {{
+                    simdgroup_half8x8 b_frag;
+                    simdgroup_load(b_frag, Bs + (sg * {tn * 8}u + uint(j * 8)) * BS_STRIDE + kk, BS_STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc[j], a_frag, b_frag, acc[j]);
+                }}
+            }}
+        }}
+    }}
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < {tn}; ++j) {{
+        simdgroup_store(acc[j], Cs + sg * {tn * 8}u + uint(j * 8), CS_STRIDE);
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+{chr(10).join(e_loops)}
+    """
+
+
+def _get_w21_rxw_q_kernel(
+    *, bits: int, m_val: int, variant: str, out_mode: str, x_dtype: str
+) -> Any:
+    kname = f"m1max_w21_rxw_q{bits}_{variant}_{out_mode}_m{m_val}_x{x_dtype}"
+    kernel = _Q8_KERNEL_CACHE.get(kname)
+    if kernel is None:
+        in_names = ["x", "weight", "scales", "biases"]
+        if out_mode in ("crelu2_bf16", "crelu2_fp16"):
+            in_names.append("clamp_scale")
+        elif out_mode == "bf16_add":
+            in_names.append("residual")
+        kernel = mx.fast.metal_kernel(
+            name=kname,
+            input_names=in_names,
+            output_names=["out"],
+            source=_make_w21_rxw_q_source(
+                bits=bits, m_val=m_val, variant=variant, out_mode=out_mode, x_dtype=x_dtype
+            ),
+            header=_Q8_HEADER,
+        )
+        _Q8_KERNEL_CACHE[kname] = kernel
+    return kernel
+
+
+def _get_w21_predeq_q_kernel(
+    *,
+    bits: int,
+    m_val: int,
+    variant: str,
+    out_mode: str,
+    x_dtype: str,
+    tg_size: int | None = None,
+    bmax_block_size: int = 0,
+) -> Any:
+    _, _, def_tg, _, _ = _w21_predeq_spec(variant)
+    eff_tg = def_tg if tg_size is None else tg_size
+    bm_tag = f"_bm{bmax_block_size}" if bmax_block_size > 0 else ""
+    kname = f"m1max_w21_pre_q{bits}_{variant}_{out_mode}_m{m_val}_t{eff_tg}_x{x_dtype}{bm_tag}"
+    kernel = _Q8_KERNEL_CACHE.get(kname)
+    if kernel is None:
+        in_names = ["x", "weight", "scales", "biases"]
+        if out_mode in ("crelu2_bf16", "crelu2_fp16"):
+            in_names.append("clamp_scale")
+        elif out_mode == "bf16_add":
+            in_names.append("residual")
+        kernel = mx.fast.metal_kernel(
+            name=kname,
+            input_names=in_names,
+            output_names=["out", "bmax"] if bmax_block_size > 0 else ["out"],
+            source=_make_w21_predeq_q_source(
+                bits=bits,
+                m_val=m_val,
+                variant=variant,
+                out_mode=out_mode,
+                x_dtype=x_dtype,
+                tg_size=eff_tg,
+                bmax_block_size=bmax_block_size,
+            ),
+            header=_Q8_HEADER,
+        )
+        _Q8_KERNEL_CACHE[kname] = kernel
+    return kernel
+
+
+def _get_w21_m8_mma_kernel(
+    *, bits: int, variant: str, out_mode: str, x_dtype: str
+) -> Any:
+    kname = f"m1max_w21_m8_q{bits}_{variant}_{out_mode}_x{x_dtype}"
+    kernel = _Q8_KERNEL_CACHE.get(kname)
+    if kernel is None:
+        in_names = ["x", "weight", "scales", "biases"]
+        if out_mode in ("crelu2_bf16", "crelu2_fp16"):
+            in_names.append("clamp_scale")
+        elif out_mode == "bf16_add":
+            in_names.append("residual")
+        kernel = mx.fast.metal_kernel(
+            name=kname,
+            input_names=in_names,
+            output_names=["out"],
+            source=_make_w21_m8_mma_source(
+                bits=bits, variant=variant, out_mode=out_mode, x_dtype=x_dtype
+            ),
+            header="#include <metal_simdgroup_matrix>\n" + _Q8_HEADER,
         )
         _Q8_KERNEL_CACHE[kname] = kernel
     return kernel
@@ -7170,11 +8734,50 @@ def _get_w12_multirow_q_plan(
     n_out: int,
     k_in: int = 0,
     scales_dtype: Any,
+    x_dtype: Any = _MX_BF16,
 ) -> tuple[Any, Any, tuple[int, int, int], tuple[int, int, int], list[tuple[int, int]], list[Any]]:
-    kb = _w16_k_bucket(k_in) if variant in _W16_TRUNK_DECODE_SET else 0
-    ckey = (bits, variant, out_mode, m_rows, n_out, kb, scales_dtype)
+    kb = _w12_cache_kb(variant, bits, n_out, k_in)
+    x_tag = "f16" if (x_dtype == _MX_F16 and variant in _NATIVE_F16_TRUNK_DECODE_SET) else "bf16"
+    ckey = (bits, variant, out_mode, m_rows, n_out, kb, scales_dtype, x_tag)
     plan = _W12_DISPATCH_CACHE.get(ckey)
     if plan is not None:
+        return plan
+    if variant in _W21_TRUNK_DECODE_SET:
+        if kb >= 1:
+            odt = _OUT_DT_F16 if out_mode == "crelu2_fp16" else _OUT_DT_BF16
+            if variant in _W21_RXW_DECODE_SET:
+                _, _, rpsg, nsg, _ = _w21_rxw_spec(variant)
+                kernel = _get_w21_rxw_q_kernel(
+                    bits=bits, m_val=m_rows, variant=variant, out_mode=out_mode, x_dtype=x_tag
+                )
+                gy = (n_out // (rpsg * nsg)) * nsg
+                plan = (kernel, _TEMPLATE_T_META[scales_dtype], (32, gy, 1), (32, nsg, 1), [(m_rows, n_out)], odt)
+            elif variant in _W21_PREDEQ_DECODE_SET:
+                lanes, r_row, def_tg, _, _ = _w21_predeq_spec(variant)
+                kernel = _get_w21_predeq_q_kernel(
+                    bits=bits, m_val=m_rows, variant=variant, out_mode=out_mode, x_dtype=x_tag, tg_size=def_tg
+                )
+                rows_per_tg = (def_tg // lanes) * r_row
+                n_tgs = (n_out + rows_per_tg - 1) // rows_per_tg
+                tg_t = _TG_128 if def_tg == 128 else _TG_256
+                plan = (kernel, _TEMPLATE_T_META[scales_dtype], (n_tgs * def_tg, 1, 1), tg_t, [(m_rows, n_out)], odt)
+            else:
+                bn, _, nsg, _, _ = _w21_m8_mma_spec(variant)
+                kernel = _get_w21_m8_mma_kernel(
+                    bits=bits, variant=variant, out_mode=out_mode, x_dtype=x_tag
+                )
+                tg = nsg * 32
+                n_tgs = (n_out + bn - 1) // bn
+                plan = (kernel, _TEMPLATE_T_META[scales_dtype], (n_tgs * tg, 1, 1), (tg, 1, 1), [(m_rows, n_out)], odt)
+            _W12_DISPATCH_CACHE[ckey] = plan
+            return plan
+        fb_variant = "r2_fpre_u2" if bits == 4 else "r4_qdot"
+        fb_out_mode = "crelu2_bf16" if out_mode == "crelu2_fp16" else out_mode
+        plan = _get_w12_multirow_q_plan(
+            bits=bits, variant=fb_variant, out_mode=fb_out_mode,
+            m_rows=m_rows, n_out=n_out, k_in=k_in, scales_dtype=scales_dtype, x_dtype=_MX_BF16,
+        )
+        _W12_DISPATCH_CACHE[ckey] = plan
         return plan
     if variant in _W16_TRUNK_DECODE_SET:
         rpsg, nsg, _, want_u4, force_vpt, _ = _w16_m1_spec(variant)
@@ -7184,17 +8787,19 @@ def _get_w12_multirow_q_plan(
             vpt = force_vpt if force_vpt is not None else (16 if (u4_2h or kb >= 2) else 8)
             kernel = _get_w16_m1_q_kernel(
                 bits=bits, m_val=m_rows, variant=variant, out_mode=out_mode,
-                vpt=vpt, u4_2h=u4_2h, x_is_fp32=False,
+                vpt=vpt, u4_2h=u4_2h, x_is_fp32=False, x_dtype=x_tag,
             )
             gy = (n_out // (rpsg * nsg)) * nsg
-            plan = (kernel, _TEMPLATE_T_META[scales_dtype], (32, gy, 1), (32, nsg, 1), [(m_rows, n_out)], _OUT_DT_BF16)
+            odt = _OUT_DT_F16 if out_mode == "crelu2_fp16" else _OUT_DT_BF16
+            plan = (kernel, _TEMPLATE_T_META[scales_dtype], (32, gy, 1), (32, nsg, 1), [(m_rows, n_out)], odt)
             _W12_DISPATCH_CACHE[ckey] = plan
             return plan
         # Non-multiple odd-N or K<256 / K%256!=0 cleanly delegates to exact W12/W15 arbitrary-(N,K64) kernel!
         fb_variant = "r2_fpre_u2" if (bits == 4 and rpsg == 2) else ("r2_fpre" if rpsg == 2 else "r4_qdot")
+        fb_out_mode = "crelu2_bf16" if out_mode == "crelu2_fp16" else out_mode
         plan = _get_w12_multirow_q_plan(
-            bits=bits, variant=fb_variant, out_mode=out_mode,
-            m_rows=m_rows, n_out=n_out, k_in=k_in, scales_dtype=scales_dtype,
+            bits=bits, variant=fb_variant, out_mode=fb_out_mode,
+            m_rows=m_rows, n_out=n_out, k_in=k_in, scales_dtype=scales_dtype, x_dtype=_MX_BF16,
         )
         _W12_DISPATCH_CACHE[ckey] = plan
         return plan
@@ -7263,11 +8868,23 @@ def _dispatch_w12_multirow_q_metal(
     m_rows = x_2d.shape[0]
     k_in = x_2d.shape[1]
     n_out = weight.shape[0]
+    x_in = x_2d
+    if x_2d.dtype == _MX_F16:
+        if variant in _W21_TRUNK_DECODE_SET:
+            if not _w21_can_dispatch(bits, variant, n_out, k_in):
+                x_in = x_2d.astype(_MX_BF16)
+        elif variant in _W16_TRUNK_DECODE_SET:
+            rpsg, nsg, _, _, _, _ = _w16_m1_spec(variant)
+            kw_est = k_in >> (3 if bits == 4 else 2)
+            if not ((n_out % (rpsg * nsg)) == 0 and (n_out * kw_est) < 0x7FFF_0000 and _w16_k_bucket(k_in) >= 1):
+                x_in = x_2d.astype(_MX_BF16)
+        else:
+            x_in = x_2d.astype(_MX_BF16)
     kernel, tpl, grid, tg, osh, odt = _get_w12_multirow_q_plan(
         bits=bits, variant=variant, out_mode=out_mode,
-        m_rows=m_rows, n_out=n_out, k_in=k_in, scales_dtype=scales.dtype,
+        m_rows=m_rows, n_out=n_out, k_in=k_in, scales_dtype=scales.dtype, x_dtype=x_in.dtype,
     )
-    inputs = [x_2d, weight, scales, biases] if extra_inputs is None else [x_2d, weight, scales, biases, *extra_inputs]
+    inputs = [x_in, weight, scales, biases] if extra_inputs is None else [x_in, weight, scales, biases, *extra_inputs]
     (out_2d,) = kernel(
         inputs=inputs,
         template=tpl,
@@ -7276,6 +8893,8 @@ def _dispatch_w12_multirow_q_metal(
         output_shapes=osh,
         output_dtypes=odt,
     )
+    if out_mode == "crelu2_fp16" and out_2d.dtype != _MX_F16:
+        return out_2d.astype(_MX_F16)
     return out_2d
 
 
@@ -7303,7 +8922,7 @@ def skinny_q4_gemv(
     """
     if variant not in _W12_TRUNK_DECODE_SET:
         raise ValueError(
-            f"Unsupported W12/W14/W15/W16/W17/W18 decode variant={variant!r}; expected {W12_TRUNK_DECODE_VARIANTS + W14_TRUNK_DECODE_VARIANTS + W15_TRUNK_DECODE_VARIANTS + W16_TRUNK_DECODE_VARIANTS + W17_TRUNK_DECODE_VARIANTS + W18_TRUNK_DECODE_VARIANTS}"
+            f"Unsupported W12/W14/W15/W16/W17/W18/W21 decode variant={variant!r}; expected {W12_TRUNK_DECODE_VARIANTS + W14_TRUNK_DECODE_VARIANTS + W15_TRUNK_DECODE_VARIANTS + W16_TRUNK_DECODE_VARIANTS + W17_TRUNK_DECODE_VARIANTS + W18_TRUNK_DECODE_VARIANTS + W21_TRUNK_DECODE_VARIANTS}"
         )
     if weight.ndim != 2:
         raise ValueError(f"Expected 2D packed weight, got {weight.shape}")
@@ -7319,7 +8938,7 @@ def skinny_q4_gemv(
     if (
         prefill_mma_min_rows is not None
         and m_rows >= prefill_mma_min_rows
-        and x.dtype == _MX_BF16
+        and x.dtype in _VALID_X_DECODE_DTYPES
         and mx.default_device() == _MX_GPU
         and _is_supported_prefill_mma_q_gs64(weight, scales, biases, k_in, group_size, bits)
     ):
@@ -7329,7 +8948,7 @@ def skinny_q4_gemv(
         )
 
     if (
-        x.dtype != _MX_BF16
+        x.dtype not in _VALID_X_DECODE_DTYPES
         or m_rows > MAX_SKINNY_Q8_M
         or (m_rows == 1 and not force_custom_m1)
         or x.nbytes <= 64
@@ -7338,8 +8957,8 @@ def skinny_q4_gemv(
         or not _is_supported_prefill_mma_q_gs64(weight, scales, biases, k_in, group_size, bits)
         or mx.default_device() != _MX_GPU
     ):
-        out = mx.quantized_matmul(
-            x, weight, scales=scales, biases=biases,
+        out = _qmm_safe(
+            x, weight, scales, biases,
             transpose=True, group_size=group_size, bits=bits, mode="affine",
         )
         return (out + bias) if bias is not None else out
@@ -7642,7 +9261,7 @@ def _make_w12_q_bf16_dual_source(*, bits: int, m_val: int, variant: str) -> str:
 """
 
 
-def _make_w16_m1_dual_source(*, bits: int, m_val: int, variant: str, vpt: int) -> str:
+def _make_w16_m1_dual_source(*, bits: int, m_val: int, variant: str, vpt: int, x_is_f16: bool = False) -> str:
     """Build Wave 16.5/17 (`W16/W17-GEMV`) zero-branch 32-bit `int` 1-dispatch `m1_*` Q4/Q8 + BF16 dual GEMV.
 
     Fuses `wqkv_gate` (`[18432, 3072]`) + `w_decay_beta` (`BF16 [96, 3072]`) into ONE zero-spill
@@ -8005,7 +9624,7 @@ def _make_w16_m1_dual_source(*, bits: int, m_val: int, variant: str, vpt: int) -
                 for (int r = 0; r < RPSG; ++r) result[m][r] += float(acc[r]);
             }}"""
 
-    return f"""
+    src = f"""
     constexpr int M = {m_val}, RPSG = {rpsg}, NSG = {nsg}, VPT = {vpt}, V4 = {v4}, BF_V4 = {bf_v4}, WORDS = {words}, BLOCK = {block};
     const int K = x_shape[1], N_q = weight_q_shape[0], N_b = weight_b_shape[0];
     const int Kw = weight_q_shape[1], Kg = scales_shape[1];
@@ -8063,6 +9682,19 @@ def _make_w16_m1_dual_source(*, bits: int, m_val: int, variant: str, vpt: int) -
             }}
     }}
 """
+    if x_is_f16:
+        src = (
+            src.replace("const device bfloat* xp =", "const device half* xp =")
+            .replace(
+                "const device metal::vec<bfloat, 4>* xr = (const device metal::vec<bfloat, 4>*)(xp",
+                "const device half4* xr = (const device half4*)(xp",
+            )
+            .replace(
+                "((const device metal::vec<bfloat, 4>*)(xp",
+                "((const device half4*)(xp",
+            )
+        )
+    return src
 
 
 def q4_bf16_dual_gemv(
@@ -8103,7 +9735,7 @@ def q4_bf16_dual_gemv(
 
     if (
         mx.default_device() != mx.gpu
-        or x.dtype != mx.bfloat16
+        or x.dtype not in _VALID_X_DECODE_DTYPES
         or weight_b.dtype != mx.bfloat16
         or int(weight_b.shape[1]) != k_in
         or m_rows > MAX_SKINNY_Q8_M
@@ -8113,11 +9745,12 @@ def q4_bf16_dual_gemv(
         or weight_q.nbytes <= 64
         or weight_b.nbytes <= 64
     ):
-        oq = mx.quantized_matmul(
-            x, weight_q, scales=scales, biases=biases,
+        x_fb = x.astype(_MX_BF16) if x.dtype == _MX_F16 else x
+        oq = _qmm_safe(
+            x_fb, weight_q, scales, biases,
             transpose=True, group_size=group_size, bits=bits, mode="affine",
         )
-        ob = x @ weight_b.T
+        ob = x_fb @ weight_b.T
         return oq, ob
 
     x_2d = x if x.ndim == 2 else x.reshape(m_rows, k_in)
@@ -8143,14 +9776,18 @@ def q4_bf16_dual_gemv(
                 unpack_mode = "q8c" if bits == 8 else "q4c"
             else:
                 unpack_mode = "raw"
-            kname = f"m1max_w16_dual_q{bits}_bf16_{variant}_v{vpt}_m{m_rows}"
+            x_is_f16 = x_2d.dtype == _MX_F16
+            x_tag = "_f16" if x_is_f16 else ""
+            kname = f"m1max_w16_dual_q{bits}_bf16_{variant}{x_tag}_v{vpt}_m{m_rows}"
             kernel = _Q8_KERNEL_CACHE.get(kname)
             if kernel is None:
                 kernel = mx.fast.metal_kernel(
                     name=kname,
                     input_names=["x", "weight_q", "scales", "biases", "weight_b"],
                     output_names=["out_q", "out_b"],
-                    source=_make_w16_m1_dual_source(bits=bits, m_val=m_rows, variant=variant, vpt=vpt),
+                    source=_make_w16_m1_dual_source(
+                        bits=bits, m_val=m_rows, variant=variant, vpt=vpt, x_is_f16=x_is_f16
+                    ),
                     header=_w16_m1_unpack_header(
                         bits=bits, vpt=sub_vpt, pre_fma=(mode in ("pf_f32", "pf_h16")), unpack_mode=unpack_mode
                     ),
@@ -8172,6 +9809,9 @@ def q4_bf16_dual_gemv(
         # Odd N_q/N_b or K<256 fallback to exact W12 arbitrary-(N, K64) dual kernel
         variant = "r4_qdot"
 
+    # Legacy W12 dual kernel requires bfloat16 x (cast cleanly if W19 float16 fell through).
+    if x_2d.dtype == _MX_F16:
+        x_2d = x_2d.astype(_MX_BF16)
     lanes, r_row, _ = _w12_multirow_spec(bits=bits, variant=variant)
     kname = f"m1max_w12_dual_q{bits}_bf16_{variant}_m{m_rows}"
     kernel = _Q8_KERNEL_CACHE.get(kname)
@@ -8600,7 +10240,7 @@ class G13PrefillQ8Linear(nn.QuantizedLinear):
         if (
             self._prefill_mode == "hybrid"
             and self._prefill_mma_min_rows <= rows < self._prefill_min_rows
-            and x.dtype == mx.bfloat16
+            and x.dtype in _VALID_X_DECODE_DTYPES
             and self.mode == "affine"
             and self.bits in (4, 8)
             and self.group_size == Q8_GROUP_SIZE
@@ -8625,7 +10265,7 @@ class G13PrefillQ8Linear(nn.QuantizedLinear):
             )
         if (
             rows >= self._prefill_min_rows
-            and x.dtype == mx.bfloat16
+            and x.dtype in _VALID_X_DECODE_DTYPES
             and self.mode == "affine"
             and self.bits in (4, 6, 8)
             and mx.default_device() == mx.gpu
@@ -8648,7 +10288,8 @@ class G13PrefillQ8Linear(nn.QuantizedLinear):
                     mode=self.mode,
                     variant=self._prefill_mma_variant,
                 )
-            w = mx.depends(self.weight, x)
+            x_bf = x if x.dtype == _MX_BF16 else x.astype(_MX_BF16)
+            w = mx.depends(self.weight, x_bf)
             dense = mx.dequantize(
                 w,
                 self.scales,
@@ -8658,11 +10299,12 @@ class G13PrefillQ8Linear(nn.QuantizedLinear):
                 mode=self.mode,
                 dtype=mx.bfloat16,
             )
-            out = x @ dense.T
+            out = x_bf @ dense.T
             if "bias" in self:
                 out = out + self["bias"]
             return out
-        return super().__call__(x)
+        x_fb = x.astype(self.scales.dtype) if (x.dtype == _MX_F16 and self.scales.dtype == _MX_BF16) else x
+        return super().__call__(x_fb)
 
 
 _G13_STOCK_F32_SENTINEL = object()
@@ -8742,21 +10384,25 @@ class G13TrunkQ8Linear(G13PrefillQ8Linear):
             is_dict_routes = isinstance(routes_src, dict)
         is_stock = (not can_custom) or all(rn == "stock_bf16" for rn in rnames[1:])
         plans: list[Any] = [None] * (MAX_SKINNY_Q8_M + 1)
+        plans_f16: list[Any] = [None] * (MAX_SKINNY_Q8_M + 1)
         if not is_stock:
             for m in range(1, MAX_SKINNY_Q8_M + 1):
                 rn = rnames[m]
                 if rn == "stock_bf16":
                     plans[m] = None
+                    plans_f16[m] = None
                 elif rn == "stock_f32":
                     plans[m] = _G13_STOCK_F32_SENTINEL
+                    plans_f16[m] = _G13_STOCK_F32_SENTINEL
                 else:
                     plans[m] = _G13_UNBUILT_SENTINEL
+                    plans_f16[m] = _G13_UNBUILT_SENTINEL
         f = (
             w, s, b, bias, routes_src,
             bits, gs, mode, n_out, k_in, cutoff,
             is_stock, is_dict_routes, (w.nbytes > 64 and s.nbytes > 64),
             rnames, plans, self._decode_lane_mode, self._decode_tg_8lane,
-            pmode, pmin, pmma_min, self._prefill_mma_variant,
+            pmode, pmin, pmma_min, self._prefill_mma_variant, plans_f16,
         )
         object.__setattr__(self, "_f", f)
         return f
@@ -8796,7 +10442,7 @@ class G13TrunkQ8Linear(G13PrefillQ8Linear):
             k_in = shp[-1]
             rows = (x.size // k_in) if k_in > 0 else 0
         else:
-            out = mx.quantized_matmul(x, w, scales=s, biases=b, transpose=True, group_size=f[6], bits=f[5], mode=f[7])
+            out = _qmm_safe(x, w, s, b, transpose=True, group_size=f[6], bits=f[5], mode=f[7])
             return (out + bias) if bias is not None else out
 
         if rows >= f[10]:
@@ -8804,15 +10450,18 @@ class G13TrunkQ8Linear(G13PrefillQ8Linear):
 
         # Fast path 1 (~100+ stock_bf16 linears/step): ZERO mx.default_device(), ZERO nn.Module.__getattr__!
         if f[11]:
-            out = mx.quantized_matmul(x, w, scales=s, biases=b, transpose=True, group_size=f[6], bits=f[5], mode=f[7])
+            out = _qmm_safe(x, w, s, b, transpose=True, group_size=f[6], bits=f[5], mode=f[7])
             return (out + bias) if bias is not None else out
 
-        if 1 <= rows <= MAX_SKINNY_Q8_M and x.dtype == _MX_BF16 and k_in == f[9]:
+        xdt = x.dtype
+        if 1 <= rows <= MAX_SKINNY_Q8_M and (xdt == _MX_BF16 or xdt == _MX_F16) and k_in == f[9]:
             if f[12] and f[4].get(rows, "stock_bf16") != f[14][rows]:
                 f = self._rebuild_fast_cache(w, s, b, bias)
-            plan = f[15][rows]
+            is_f16 = xdt == _MX_F16
+            plan_arr = f[22] if is_f16 else f[15]
+            plan = plan_arr[rows]
             if plan is None:
-                out = mx.quantized_matmul(x, w, scales=s, biases=b, transpose=True, group_size=f[6], bits=f[5], mode=f[7])
+                out = _qmm_safe(x, w, s, b, transpose=True, group_size=f[6], bits=f[5], mode=f[7])
                 return (out + bias) if bias is not None else out
             if mx.default_device() == _MX_GPU:
                 if plan is _G13_STOCK_F32_SENTINEL:
@@ -8824,30 +10473,57 @@ class G13TrunkQ8Linear(G13PrefillQ8Linear):
                 route = f[14][rows]
                 if route == "m1_qmv":
                     if f[13] and x.nbytes > 64:
-                        if plan is _G13_UNBUILT_SENTINEL:
-                            plan = _get_m1_qmv_plan(f[5], rows, f[8], f[9], s.dtype)
-                            f[15][rows] = plan
-                        if plan is not None:
-                            kernel, tpl, grid, tg, osh, odt = plan
-                            x_2d = x if nd == 2 else x.reshape(rows, k_in)
+                        if f[15][rows] is _G13_UNBUILT_SENTINEL:
+                            f[15][rows] = _get_m1_qmv_plan(f[5], rows, f[8], f[9], s.dtype)
+                        m1_plan = f[15][rows]
+                        if m1_plan is not None:
+                            kernel, tpl, grid, tg, osh, odt = m1_plan
+                            x_bf = x.astype(_MX_BF16) if is_f16 else x
+                            x_2d = x_bf if nd == 2 else x_bf.reshape(rows, k_in)
                             (out_2d,) = kernel(inputs=[x_2d, w, s, b], template=tpl, grid=grid, threadgroup=tg, output_shapes=osh, output_dtypes=odt)
                             out = out_2d if nd == 2 else out_2d.reshape((*shp[:-1], f[8]))
                             return (out + bias) if bias is not None else out
                 elif route in _W12_TRUNK_DECODE_SET:
                     if f[13] and x.nbytes > 64:
+                        if is_f16:
+                            if plan is _G13_UNBUILT_SENTINEL:
+                                need_cast = True
+                                if route in _W21_TRUNK_DECODE_SET:
+                                    if _w21_can_dispatch(f[5], route, f[8], f[9]):
+                                        need_cast = False
+                                elif route in _W16_TRUNK_DECODE_SET:
+                                    rpsg, nsg, _, _, _, _ = _w16_m1_spec(route)
+                                    kw_est = f[9] >> (3 if f[5] == 4 else 2)
+                                    if (f[8] % (rpsg * nsg)) == 0 and (f[8] * kw_est) < 0x7FFF_0000 and _w16_k_bucket(f[9]) >= 1:
+                                        need_cast = False
+                                base_plan = _get_w12_multirow_q_plan(
+                                    bits=f[5], variant=route, out_mode="bf16",
+                                    m_rows=rows, n_out=f[8], k_in=f[9], scales_dtype=s.dtype,
+                                    x_dtype=_MX_BF16 if need_cast else _MX_F16,
+                                )
+                                plan = (need_cast, base_plan)
+                                plan_arr[rows] = plan
+                            need_cast, (kernel, tpl, grid, tg, osh, odt) = plan
+                            x_in = x.astype(_MX_BF16) if need_cast else x
+                            x_2d = x_in if nd == 2 else x_in.reshape(rows, k_in)
+                            (out_2d,) = kernel(inputs=[x_2d, w, s, b], template=tpl, grid=grid, threadgroup=tg, output_shapes=osh, output_dtypes=odt)
+                            out = out_2d if nd == 2 else out_2d.reshape((*shp[:-1], f[8]))
+                            return (out + bias) if bias is not None else out
                         if plan is _G13_UNBUILT_SENTINEL:
                             plan = _get_w12_multirow_q_plan(
                                 bits=f[5], variant=route, out_mode="bf16",
                                 m_rows=rows, n_out=f[8], k_in=f[9], scales_dtype=s.dtype,
+                                x_dtype=_MX_BF16,
                             )
-                            f[15][rows] = plan
+                            plan_arr[rows] = plan
                         kernel, tpl, grid, tg, osh, odt = plan
                         x_2d = x if nd == 2 else x.reshape(rows, k_in)
                         (out_2d,) = kernel(inputs=[x_2d, w, s, b], template=tpl, grid=grid, threadgroup=tg, output_shapes=osh, output_dtypes=odt)
                         out = out_2d if nd == 2 else out_2d.reshape((*shp[:-1], f[8]))
                         return (out + bias) if bias is not None else out
                 elif f[5] == Q8_BITS:
-                    x_2d = x if nd == 2 else x.reshape(rows, k_in)
+                    x_bf = x.astype(_MX_BF16) if is_f16 else x
+                    x_2d = x_bf if nd == 2 else x_bf.reshape(rows, k_in)
                     out_2d = _dispatch_q8_metal(
                         x_2d, w, s, b, out_mode="bf16", out_dtype=_MX_BF16,
                         lane_mode=f[16], threadgroup_size=f[17], variant=route,
@@ -8855,7 +10531,7 @@ class G13TrunkQ8Linear(G13PrefillQ8Linear):
                     out = out_2d if nd == 2 else out_2d.reshape((*shp[:-1], f[8]))
                     return (out + bias) if bias is not None else out
 
-        out = mx.quantized_matmul(x, w, scales=s, biases=b, transpose=True, group_size=f[6], bits=f[5], mode=f[7])
+        out = _qmm_safe(x, w, s, b, transpose=True, group_size=f[6], bits=f[5], mode=f[7])
         return (out + bias) if bias is not None else out
 
 
@@ -8922,7 +10598,7 @@ def linear_q8_or_bf16(linear: nn.Module, x: mx.array) -> mx.array:
 
 
 def skinny_q8_linear_fn(x: mx.array, linear: nn.Module) -> mx.array:
-    """Hook matching `_m1max_gdp_kernels` / `_m1max_dsa_kernels` `q8_linear_fn(x, linear)` signature.
+    """Hook matching `kernel-gdp` / `kernel-dsa` `q8_linear_fn(x, linear)` signature.
 
     Directly passable as `q8_linear_fn=skinny_q8_linear_fn` to
     `project_gdp_inputs_split`, `gdp_layer_forward_fused`, and
@@ -9394,6 +11070,7 @@ def install_g13_trunk_q8_linears(
         *W16_TRUNK_DECODE_VARIANTS,
         *W17_TRUNK_DECODE_VARIANTS,
         *W18_TRUNK_DECODE_VARIANTS,
+        *W21_TRUNK_DECODE_VARIANTS,
     }
 
     def _validate_routes(r_spec: dict[int, str] | str) -> dict[int, str] | str:
@@ -9525,18 +11202,170 @@ def install_g13_trunk_q8_linears(
 # Wave 17 (`W17-SPARSE-COL`): Zero-Barrier `simd_ballot + ctz + simd_shuffle`
 # Column-Major Activation-Sparse `w2_col` Decode + Non-Transposed Prefill MMA
 # ---------------------------------------------------------------------------
-def _w17_sparse_col_spec(variant: str) -> tuple[int, int]:
-    specs = {
-        "bal_b64_s4":  (64, 4),
-        "bal_b64_s8":  (64, 8),
-        "bal_b128_s4": (128, 4),
-        "bal_b128_s8": (128, 8),
-        "bal_b256_s4": (256, 4),
-        "bal_b256_s8": (256, 8),
+def _w17_sparse_col_spec(variant: str) -> tuple[int, int, str, int, bool, bool]:
+    """Return `(bn, nsg, mode, split_k, zl2, m_major)` for W17/W19 sparse col variants."""
+    specs: dict[str, tuple[int, int, str, int, bool, bool]] = {
+        "bal_b64_s4":        (64,  4, "union", 1, False, False),
+        "bal_b64_s8":        (64,  8, "union", 1, False, False),
+        "bal_b128_s4":       (128, 4, "union", 1, False, False),
+        "bal_b128_s8":       (128, 8, "union", 1, False, False),
+        "bal_b256_s4":       (256, 4, "union", 1, False, False),
+        "bal_b256_s8":       (256, 8, "union", 1, False, False),
+        # Wave 19 (`W19-DENSE-W2-SPARSE`) 32-core M1 Max high-occupancy variants (48-96+ TGs!)
+        "tok_b128_s4_z2":    (128, 4, "tok",   1, True,  False),
+        "tok_b128_s4_mm_z2": (128, 4, "tok",   1, True,  True),
+        "tok_b128_s8_z2":    (128, 8, "tok",   1, True,  False),
+        "tok_b64_s4_z2":     (64,  4, "tok",   1, True,  False),
+        "bal_b128_s4_sk2":   (128, 4, "union", 2, False, False),
+        "bal_b128_s4_sk4":   (128, 4, "union", 4, False, False),
+        "bal_b128_s8_sk2":   (128, 8, "union", 2, True,  False),
+        "bal_b64_s8_z2":     (64,  8, "union", 1, True,  False),
     }
     if variant not in specs:
-        raise ValueError(f"Unsupported W17 sparse col variant={variant!r}; expected {W17_SPARSE_COL_VARIANTS}")
+        raise ValueError(
+            f"Unsupported W17/W19 sparse col variant={variant!r}; expected {W17_SPARSE_COL_VARIANTS + W19_SPARSE_COL_VARIANTS}"
+        )
     return specs[variant]
+
+
+def _make_w19_tok_sparse_col_source(
+    *,
+    bits: int,
+    bn: int,
+    nsg: int,
+    zl2: bool,
+    m_major: bool,
+    has_residual: bool,
+    h_is_f16: bool,
+) -> str:
+    """Wave 19 (`W19-DENSE-W2-SPARSE`) 1-dispatch per-token `w2_col` sparse kernel.
+
+    - `grid = (N/BN, M)` or `(M, N/BN)` launches `24*M` (`48/72/96` TGs @ `M=2..4`) or
+      `48*M` (`48..192` TGs!) -> fills ALL 32 M1 Max cores in 1 SINGLE dispatch!
+    - Constant `M=1` register file (`float2`/`float4` = 2..4 acc regs regardless of `M`!),
+      1 PSO across ALL `M=1..8`, skips `72.9%` per-token zeros (vs `50.8%` union @ `M=4`!),
+      supports native `bfloat16` AND `float16` `h` + optional fused `+ residual`!
+    """
+    assert bits in (4, 8) and bn in (64, 128) and nsg in (4, 8)
+    cpl = bn // 32
+    nt = nsg * 32
+    h_cvt = "float(as_type<half>(raw))" if h_is_f16 else "float(as_type<bfloat>(raw))"
+    if m_major:
+        coord = "const int m = int(threadgroup_position_in_grid.x);\n    const int n0 = int(threadgroup_position_in_grid.y) * BN;"
+    else:
+        coord = "const int n0 = int(threadgroup_position_in_grid.x) * BN;\n    const int m = int(threadgroup_position_in_grid.y);"
+    store_expr = (
+        "out[m * N + n0 + c] = bfloat(float(bfloat(s)) + float(residual[m * N + n0 + c]));"
+        if has_residual
+        else "out[m * N + n0 + c] = bfloat(s);"
+    )
+    if cpl == 2:
+        vec_t = "float2"
+        g_col_expr = "n0 >> 6"  # All 32 lanes share ONE SINGLE gs=64 group!
+        if bits == 4:
+            w_ptr = "    const device uchar* w_b = (const device uchar*)w_col;\n    const int Kb = Kw * 4;"
+            def step(ak: str, suf: str) -> str:
+                return f"""            const float sc{suf} = float(s_col[{ak} * Kg + g_col]), bi{suf} = float(b_col[{ak} * Kg + g_col]);
+            const uchar wb{suf} = w_b[{ak} * Kb + (n0 >> 1) + int(lid)];
+            const float2 wf{suf} = fma(float2(float(wb{suf} & 15u), float(wb{suf} >> 4)), sc{suf}, bi{suf});"""
+        else:
+            w_ptr = "    const device uchar2* w_b = (const device uchar2*)w_col;\n    const int Kb = Kw * 2;"
+            def step(ak: str, suf: str) -> str:
+                return f"""            const float sc{suf} = float(s_col[{ak} * Kg + g_col]), bi{suf} = float(b_col[{ak} * Kg + g_col]);
+            const float2 wf{suf} = fma(float2(w_b[{ak} * Kb + (n0 >> 1) + int(lid)]), sc{suf}, bi{suf});"""
+    else:
+        vec_t = "float4"
+        g_col_expr = "(n0 + int(lid) * 4) >> 6"
+        if bits == 4:
+            w_ptr = "    const device uint16_t* w_h = (const device uint16_t*)w_col;\n    const int Kh = Kw * 2;"
+            def step(ak: str, suf: str) -> str:
+                return f"""            const float sc{suf} = float(s_col[{ak} * Kg + g_col]), bi{suf} = float(b_col[{ak} * Kg + g_col]);
+            const uint32_t wq{suf} = uint32_t(w_h[{ak} * Kh + (n0 >> 2) + int(lid)]);
+            const float4 wf{suf} = fma(float4(float(wq{suf} & 15u), float((wq{suf} >> 4) & 15u), float((wq{suf} >> 8) & 15u), float((wq{suf} >> 12) & 15u)), sc{suf}, bi{suf});"""
+        else:
+            w_ptr = "    const device uint32_t* w_u = w_col;\n    const int Ku = Kw;"
+            def step(ak: str, suf: str) -> str:
+                return f"""            const float sc{suf} = float(s_col[{ak} * Kg + g_col]), bi{suf} = float(b_col[{ak} * Kg + g_col]);
+            const float4 wf{suf} = fma(float4(as_type<uchar4>(w_u[{ak} * Ku + (n0 >> 2) + int(lid)])), sc{suf}, bi{suf});"""
+
+    if zl2:
+        wloop = f"""        while ((mask & (mask - 1u)) != 0u) {{
+            const uint b0 = ctz(mask); mask &= (mask - 1u);
+            const uint b1 = ctz(mask); mask &= (mask - 1u);
+            const int ak0 = k0 + int(b0), ak1 = k0 + int(b1);
+{step('ak0', '0')}
+{step('ak1', '1')}
+            acc = fma(wf0, simd_shuffle(hm_lane, b0), acc);
+            acc = fma(wf1, simd_shuffle(hm_lane, b1), acc);
+        }}
+        if (mask != 0u) {{
+            const uint b0 = ctz(mask);
+            const int ak0 = k0 + int(b0);
+{step('ak0', '0')}
+            acc = fma(wf0, simd_shuffle(hm_lane, b0), acc);
+        }}"""
+    else:
+        wloop = f"""        while (mask != 0u) {{
+            const uint b0 = ctz(mask); mask &= (mask - 1u);
+            const int ak0 = k0 + int(b0);
+{step('ak0', '0')}
+            acc = fma(wf0, simd_shuffle(hm_lane, b0), acc);
+        }}"""
+
+    return f"""
+    constexpr int BN = {bn}, NSG = {nsg}, NT = {nt};
+    const int K = h_shape[1], N = s_col_shape[1] * 64, Kw = w_col_shape[1], Kg = s_col_shape[1];
+    {coord}
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = tid >> 5;
+    const uint lid = tid & 31u;
+    const int g_col = {g_col_expr};
+    const device uint16_t* h_row = (const device uint16_t*)h + m * K;
+{w_ptr}
+    threadgroup float red[NSG * BN];
+    {vec_t} acc = 0.0f;
+
+    for (int k0 = int(sg) * 32; k0 < K; k0 += NSG * 32) {{
+        const uint16_t raw = h_row[k0 + int(lid)];
+        const float hm_lane = {h_cvt};
+        uint32_t mask = uint32_t(static_cast<simd_vote::vote_t>(simd_ballot((raw & 0x7FFFu) != 0u)));
+{wloop}
+    }}
+    ((threadgroup {vec_t}*)(red + int(sg) * BN))[lid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int c = int(tid); c < BN; c += NT) {{
+        float s = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int w = 0; w < NSG; ++w) s += red[w * BN + c];
+        {store_expr}
+    }}
+"""
+
+
+def _get_w19_sparse_sk_reduce_kernel(*, split_k: int, has_residual: bool) -> Any:
+    kname = f"m1max_w19_spcol_skred_{split_k}{'_add' if has_residual else ''}"
+    kernel = _Q8_KERNEL_CACHE.get(kname)
+    if kernel is None:
+        in_names = ["part", "residual"] if has_residual else ["part"]
+        st = (
+            "out[idx] = bfloat(float(bfloat(s)) + float(residual[idx]));"
+            if has_residual
+            else "out[idx] = bfloat(s);"
+        )
+        src = f"""
+    const uint idx = thread_position_in_grid.x;
+    const uint total = part_shape[1] * part_shape[2];
+    if (idx >= total) return;
+    float s = part[idx];
+    #pragma clang loop unroll(full)
+    for (uint k = 1u; k < {split_k}u; ++k) s += part[size_t(k) * size_t(total) + size_t(idx)];
+    {st}
+"""
+        kernel = mx.fast.metal_kernel(
+            name=kname, input_names=in_names, output_names=["out"], source=src
+        )
+        _Q8_KERNEL_CACHE[kname] = kernel
+    return kernel
 
 
 def _make_w17_sparse_col_source(
@@ -9546,6 +11375,9 @@ def _make_w17_sparse_col_source(
     bn: int,
     nsg: int,
     has_residual: bool = False,
+    split_k: int = 1,
+    zl2: bool = False,
+    h_is_f16: bool = False,
 ) -> str:
     """Zero-barrier `simd_ballot + ctz + simd_shuffle` column-major activation-sparse `w2_col` decode kernel.
 
@@ -9559,11 +11391,13 @@ def _make_w17_sparse_col_source(
     assert bits in (4, 8) and 1 <= m_val <= MAX_SKINNY_Q8_M and bn in (64, 128, 256) and nsg in (2, 4, 8)
     cpl = bn // 32
     n_threads = nsg * 32
-    store_expr = (
-        "out[m * N + n0 + c] = bfloat(float(bfloat(s)) + float(residual[m * N + n0 + c]));"
-        if has_residual
-        else "out[m * N + n0 + c] = bfloat(s);"
-    )
+    h_cvt = "float(as_type<half>(raw))" if h_is_f16 else "float(as_type<bfloat>(raw))"
+    if split_k > 1:
+        store_expr = "out[(sk * M + m) * N + n0 + c] = s;"
+    elif has_residual:
+        store_expr = "out[m * N + n0 + c] = bfloat(float(bfloat(s)) + float(residual[m * N + n0 + c]));"
+    else:
+        store_expr = "out[m * N + n0 + c] = bfloat(s);"
 
     if cpl == 2:
         acc_decl = "    float2 acc[M];\n    #pragma clang loop unroll(full)\n    for (int m = 0; m < M; ++m) acc[m] = 0.0f;"
@@ -9645,32 +11479,57 @@ def _make_w17_sparse_col_source(
         if (m + 1 < M) threadgroup_barrier(mem_flags::mem_threadgroup);
     }}"""
 
-    return f"""
-    constexpr int M = {m_val}, BN = {bn}, NSG = {nsg}, NT = {n_threads}, CPL = {cpl};
-    const int K = h_shape[1], N = s_col_shape[1] * 64, Kw = w_col_shape[1], Kg = s_col_shape[1];
-    const int n0 = int(threadgroup_position_in_grid.x) * BN;
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint sg = tid >> 5;
-    const uint lid = tid & 31u;
-    const int g_col = (n0 + int(lid) * CPL) >> 6;
+    if split_k == 1:
+        k_loop_open = "    for (int k0 = int(sg) * 32; k0 < K; k0 += NSG * 32) {"
+    else:
+        k_loop_open = f"""    const int sk = int(threadgroup_position_in_grid.y);
+    const int k_chunk = ((K / 32 + {split_k} - 1) / {split_k}) * 32;
+    const int k_start = sk * k_chunk;
+    const int k_end = min(k_start + k_chunk, K);
+    for (int k0 = k_start + int(sg) * 32; k0 < k_end; k0 += NSG * 32) {{"""
 
-    const device uint16_t* h_u16 = (const device uint16_t*)h;
-{w_ptr}
-    threadgroup float red[NSG * BN];
-{acc_decl}
-
-    for (int k0 = int(sg) * 32; k0 < K; k0 += NSG * 32) {{
-        const int kk = k0 + int(lid);
-        float hm_lane[M];
-        uint nz_bits = 0u;
-        #pragma clang loop unroll(full)
-        for (int m = 0; m < M; ++m) {{
-            const uint16_t raw = h_u16[m * K + kk];
-            nz_bits |= (raw & 0x7FFFu);
-            hm_lane[m] = float(as_type<bfloat>(raw));
+    if zl2 and cpl in (2, 4):
+        w_deq_1 = (
+            w_deq.replace("ak", "ak1")
+            .replace("sc_f", "sc_f1")
+            .replace("bi_f", "bi_f1")
+            .replace(" wb =", " wb1 =")
+            .replace("(wb", "(wb1")
+            .replace(" wq =", " wq1 =")
+            .replace("(wq", "(wq1")
+            .replace(" wf =", " wf1 =")
+        )
+        fma_m_1 = fma_m.replace("wf,", "wf1,").replace(", b);", ", b1);").replace("hm =", "hm1 =").replace(", hm,", ", hm1,")
+        while_block = f"""        while ((mask & (mask - 1u)) != 0u) {{
+            const uint b = ctz(mask); mask &= (mask - 1u);
+            const uint b1 = ctz(mask); mask &= (mask - 1u);
+            const int ak = k0 + int(b);
+            const int ak1 = k0 + int(b1);
+            const float sc_f = float(s_col[ak * Kg + g_col]);
+            const float bi_f = float(b_col[ak * Kg + g_col]);
+            const float sc_f1 = float(s_col[ak1 * Kg + g_col]);
+            const float bi_f1 = float(b_col[ak1 * Kg + g_col]);
+{w_deq}
+{w_deq_1}
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) {{
+{fma_m}
+{fma_m_1}
+            }}
         }}
-        uint32_t mask = uint32_t(static_cast<simd_vote::vote_t>(simd_ballot(nz_bits != 0u)));
-        while (mask != 0u) {{
+        if (mask != 0u) {{
+            const uint b = ctz(mask);
+            const int ak = k0 + int(b);
+            const float sc_f = float(s_col[ak * Kg + g_col]);
+            const float bi_f = float(b_col[ak * Kg + g_col]);
+{w_deq}
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; ++m) {{
+{fma_m}
+            }}
+        }}"""
+    else:
+        while_block = f"""        while (mask != 0u) {{
             const uint b = ctz(mask);
             mask &= (mask - 1u);
             const int ak = k0 + int(b);
@@ -9681,27 +11540,77 @@ def _make_w17_sparse_col_source(
             for (int m = 0; m < M; ++m) {{
 {fma_m}
             }}
+        }}"""
+
+    g_col_expr = "n0 >> 6" if cpl == 2 else "(n0 + int(lid) * CPL) >> 6"
+    return f"""
+    constexpr int M = {m_val}, BN = {bn}, NSG = {nsg}, NT = {n_threads}, CPL = {cpl};
+    const int K = h_shape[1], N = s_col_shape[1] * 64, Kw = w_col_shape[1], Kg = s_col_shape[1];
+    const int n0 = int(threadgroup_position_in_grid.x) * BN;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = tid >> 5;
+    const uint lid = tid & 31u;
+    const int g_col = {g_col_expr};
+
+    const device uint16_t* h_u16 = (const device uint16_t*)h;
+{w_ptr}
+    threadgroup float red[NSG * BN];
+{acc_decl}
+
+{k_loop_open}
+        const int kk = k0 + int(lid);
+        float hm_lane[M];
+        uint nz_bits = 0u;
+        #pragma clang loop unroll(full)
+        for (int m = 0; m < M; ++m) {{
+            const uint16_t raw = h_u16[m * K + kk];
+            nz_bits |= (raw & 0x7FFFu);
+            hm_lane[m] = {h_cvt};
         }}
+        uint32_t mask = uint32_t(static_cast<simd_vote::vote_t>(simd_ballot(nz_bits != 0u)));
+{while_block}
     }}
 {red_body}
 """
 
 
-def _get_w17_sparse_col_kernel(*, bits: int, m_val: int, variant: str, has_residual: bool = False) -> Any:
-    bn, nsg = _w17_sparse_col_spec(variant)
-    kname = f"m1max_w17_spcol_q{bits}_{variant}_{'add_' if has_residual else ''}m{m_val}"
+def _get_w17_sparse_col_kernel(
+    *,
+    bits: int,
+    m_val: int,
+    variant: str,
+    has_residual: bool = False,
+    h_is_f16: bool = False,
+) -> Any:
+    bn, nsg, mode, split_k, zl2, m_major = _w17_sparse_col_spec(variant)
+    h_tag = "_f16" if h_is_f16 else ""
+    if mode == "tok":
+        # 1 single PSO covers ALL M=1..8!
+        kname = f"m1max_w19_spcol_q{bits}_{variant}{h_tag}{'_add' if has_residual else ''}"
+    else:
+        eff_res = has_residual and split_k == 1
+        kname = f"m1max_w17_spcol_q{bits}_{variant}{h_tag}_{'add_' if eff_res else ''}m{m_val}"
     kernel = _Q8_KERNEL_CACHE.get(kname)
     if kernel is None:
+        eff_res = has_residual and (mode == "tok" or split_k == 1)
         in_names = ["h", "w_col", "s_col", "b_col"]
-        if has_residual:
+        if eff_res:
             in_names.append("residual")
+        if mode == "tok":
+            src = _make_w19_tok_sparse_col_source(
+                bits=bits, bn=bn, nsg=nsg, zl2=zl2, m_major=m_major,
+                has_residual=eff_res, h_is_f16=h_is_f16,
+            )
+        else:
+            src = _make_w17_sparse_col_source(
+                bits=bits, m_val=m_val, bn=bn, nsg=nsg, has_residual=eff_res,
+                split_k=split_k, zl2=zl2, h_is_f16=h_is_f16,
+            )
         kernel = mx.fast.metal_kernel(
             name=kname,
             input_names=in_names,
             output_names=["out"],
-            source=_make_w17_sparse_col_source(
-                bits=bits, m_val=m_val, bn=bn, nsg=nsg, has_residual=has_residual,
-            ),
+            source=src,
             header=_Q8_HEADER,
         )
         _Q8_KERNEL_CACHE[kname] = kernel
@@ -9750,7 +11659,7 @@ def q_sparse_col_gemv(
     on decode, `1.06-1.14x` even at `0%` sparsity, `0 B` extra RAM, `0` extra quant!). Cleanly falls
     back to `mx.quantized_matmul(..., transpose=False)` on CPU, `M > 8`, or unsupported shapes/dtypes.
     """
-    bn, nsg = _w17_sparse_col_spec(variant)
+    bn, nsg, mode, split_k, _, m_major = _w17_sparse_col_spec(variant)
     if s_col.ndim != 2:
         raise ValueError(f"Expected 2D s_col [K, N//64], got {s_col.shape}")
     n_out = int(s_col.shape[1]) * int(group_size)
@@ -9759,7 +11668,7 @@ def q_sparse_col_gemv(
     out_shape = (*lead_shape, n_out)
     m_rows = _fast_m_rows(h)
     if m_rows == 0 or n_out == 0 or k_in == 0:
-        out = mx.zeros(out_shape, dtype=h.dtype)
+        out = mx.zeros(out_shape, dtype=_MX_BF16 if h.dtype == _MX_F16 else h.dtype)
         if bias is not None:
             out = out + bias
         return (out + residual) if residual is not None else out
@@ -9773,7 +11682,7 @@ def q_sparse_col_gemv(
     )
     if (
         mx.default_device() == _MX_GPU
-        and h.dtype == _MX_BF16
+        and h.dtype in _VALID_X_DECODE_DTYPES
         and 1 <= m_rows <= MAX_SKINNY_Q8_M
         and (k_in & 31) == 0
         and (n_out % bn) == 0
@@ -9783,21 +11692,56 @@ def q_sparse_col_gemv(
         and s_col.nbytes > 64
         and _is_supported_col_q_gs64(w_col, s_col, b_col, k_in, group_size, bits)
     ):
-        kernel = _get_w17_sparse_col_kernel(bits=bits, m_val=m_rows, variant=variant, has_residual=can_fuse_res)
-        h_2d = h if h.ndim == 2 else h.reshape(m_rows, k_in)
-        inputs = [h_2d, w_col, s_col, b_col]
-        if can_fuse_res:
-            r_2d = residual if residual.ndim == 2 else residual.reshape(m_rows, n_out)
-            inputs.append(r_2d)
-        nt = nsg * 32
-        (out_2d,) = kernel(
-            inputs=inputs,
-            template=_TEMPLATE_T_META[s_col.dtype],
-            grid=((n_out // bn) * nt, 1, 1),
-            threadgroup=(nt, 1, 1),
-            output_shapes=[(m_rows, n_out)],
-            output_dtypes=_OUT_DT_BF16,
+        h_is_f16 = h.dtype == _MX_F16
+        kernel = _get_w17_sparse_col_kernel(
+            bits=bits, m_val=m_rows, variant=variant, has_residual=can_fuse_res, h_is_f16=h_is_f16
         )
+        h_2d = h if h.ndim == 2 else h.reshape(m_rows, k_in)
+        nt = nsg * 32
+        if mode == "tok":
+            inputs = [h_2d, w_col, s_col, b_col]
+            if can_fuse_res:
+                inputs.append(residual if residual.ndim == 2 else residual.reshape(m_rows, n_out))
+            grid = (m_rows * nt, n_out // bn, 1) if m_major else ((n_out // bn) * nt, m_rows, 1)
+            (out_2d,) = kernel(
+                inputs=inputs,
+                template=_TEMPLATE_T_META[s_col.dtype],
+                grid=grid,
+                threadgroup=(nt, 1, 1),
+                output_shapes=[(m_rows, n_out)],
+                output_dtypes=_OUT_DT_BF16,
+            )
+        elif split_k > 1:
+            (part,) = kernel(
+                inputs=[h_2d, w_col, s_col, b_col],
+                template=_TEMPLATE_T_META[s_col.dtype],
+                grid=((n_out // bn) * nt, split_k, 1),
+                threadgroup=(nt, 1, 1),
+                output_shapes=[(split_k, m_rows, n_out)],
+                output_dtypes=_OUT_DT_F32,
+            )
+            rk = _get_w19_sparse_sk_reduce_kernel(split_k=split_k, has_residual=can_fuse_res)
+            r_in = [part, residual if residual.ndim == 2 else residual.reshape(m_rows, n_out)] if can_fuse_res else [part]
+            tot = m_rows * n_out
+            (out_2d,) = rk(
+                inputs=r_in,
+                grid=(((tot + 255) // 256) * 256, 1, 1),
+                threadgroup=_TG_256,
+                output_shapes=[(m_rows, n_out)],
+                output_dtypes=_OUT_DT_BF16,
+            )
+        else:
+            inputs = [h_2d, w_col, s_col, b_col]
+            if can_fuse_res:
+                inputs.append(residual if residual.ndim == 2 else residual.reshape(m_rows, n_out))
+            (out_2d,) = kernel(
+                inputs=inputs,
+                template=_TEMPLATE_T_META[s_col.dtype],
+                grid=((n_out // bn) * nt, 1, 1),
+                threadgroup=(nt, 1, 1),
+                output_shapes=[(m_rows, n_out)],
+                output_dtypes=_OUT_DT_BF16,
+            )
         out = out_2d if h.ndim == 2 else out_2d.reshape(out_shape)
         if bias is not None:
             out = out + bias
@@ -9805,8 +11749,8 @@ def q_sparse_col_gemv(
             out = out + residual
         return out
 
-    out = mx.quantized_matmul(
-        h, w_col, scales=s_col, biases=b_col,
+    out = _qmm_safe(
+        h, w_col, s_col, b_col,
         transpose=False, group_size=group_size, bits=bits, mode="affine",
     )
     if bias is not None:
@@ -10119,7 +12063,7 @@ def q_col_prefill_mma(
 
     if (
         mx.default_device() == _MX_GPU
-        and h.dtype == _MX_BF16
+        and h.dtype in _VALID_X_DECODE_DTYPES
         and (k_in & 31) == 0
         and h.nbytes > 64
         and w_col.nbytes > 64
@@ -10128,7 +12072,8 @@ def q_col_prefill_mma(
     ):
         bm, _ = _W17_COL_PREFILL_SPECS[eff_var]
         kernel = _get_w17_col_prefill_mma_kernel(bits=bits, variant=eff_var)
-        h_2d = h if h.ndim == 2 else h.reshape(m_rows, k_in)
+        h_bf = h if h.dtype == _MX_BF16 else h.astype(_MX_BF16)
+        h_2d = h_bf if h_bf.ndim == 2 else h_bf.reshape(m_rows, k_in)
         tiles_m = (m_rows + bm - 1) // bm
         tiles_n = n_out // 64
         gx = tiles_n * 4
@@ -10144,20 +12089,20 @@ def q_col_prefill_mma(
         out = out_2d if h.ndim == 2 else out_2d.reshape(out_shape)
         return (out + bias) if bias is not None else out
 
-    out = mx.quantized_matmul(
-        h, w_col, scales=s_col, biases=b_col,
+    out = _qmm_safe(
+        h, w_col, s_col, b_col,
         transpose=False, group_size=group_size, bits=bits, mode="affine",
     )
     return (out + bias) if bias is not None else out
 
 
 class G13SparseColQLinear(nn.Module):
-    """Wave 17 (`W17-SPARSE-COL`) drop-in column-major activation-sparse `w2_col` linear!
+    """Wave 17/19 (`W17/W19-SPARSE-COL`) drop-in column-major activation-sparse `w2_col` linear!
 
     Stores `w_col [K, N//pack]`, `s_col [K, N//64]`, `b_col [K, N//64]` quantized along `N` (`0 B`
-    extra RAM vs row-major `QuantizedLinear`!). Ideal for `4L Q8 dense_w2 [3072, 12288]` (`51-73%`
-    real 95B ReLU^2 zero sparsity -> `2.0-3.0x` decode speedup, `1.06-1.14x` even at `0%` sparsity,
-    `1.00-1.02x` non-transposed `col_mma` prefill at `T=512..4096` with `0 B` dequant scratch!).
+    extra RAM vs row-major `QuantizedLinear`!). Supports BOTH `bfloat16` & W19 native `float16`
+    inputs and per-`M` `decode_variant: str | dict[int, str]` (e.g. `tok_b128_s4_z2` / `bal_b128_s4_sk2`
+    filling all 32 M1 Max cores on `4L Q8 dense_w2 [3072, 12288]`), plus `col_mma` prefill (`0 B` scratch!).
     """
 
     def __init__(
@@ -10169,13 +12114,21 @@ class G13SparseColQLinear(nn.Module):
         bias: mx.array | None = None,
         group_size: int = Q8_GROUP_SIZE,
         bits: int = Q8_BITS,
-        decode_variant: str = "bal_b256_s4",
+        decode_variant: str | dict[int, str] = "tok_b128_s4_z2",
         prefill_mma_min_rows: int = 17,
         prefill_mma_variant: str = "auto",
     ) -> None:
         super().__init__()
-        if decode_variant not in _W17_SPARSE_COL_SET:
-            raise ValueError(f"Unsupported decode_variant={decode_variant!r}; expected {W17_SPARSE_COL_VARIANTS}")
+        if isinstance(decode_variant, dict):
+            for mv, dv in decode_variant.items():
+                if dv not in _W17_SPARSE_COL_SET:
+                    raise ValueError(
+                        f"Unsupported decode_variant[{mv}]={dv!r}; expected {W17_SPARSE_COL_VARIANTS + W19_SPARSE_COL_VARIANTS}"
+                    )
+        elif decode_variant not in _W17_SPARSE_COL_SET:
+            raise ValueError(
+                f"Unsupported decode_variant={decode_variant!r}; expected {W17_SPARSE_COL_VARIANTS + W19_SPARSE_COL_VARIANTS}"
+            )
         self.weight = w_col
         self.scales = s_col
         self.biases = b_col
@@ -10186,7 +12139,11 @@ class G13SparseColQLinear(nn.Module):
         self.mode = "affine"
         self.in_features = int(w_col.shape[0])
         self.out_features = int(s_col.shape[1]) * int(group_size)
-        self._decode_variant = decode_variant
+        object.__setattr__(
+            self,
+            "_decode_variant",
+            dict(decode_variant) if isinstance(decode_variant, dict) else decode_variant,
+        )
         self._prefill_mma_min_rows = int(prefill_mma_min_rows)
         self._prefill_mma_variant = prefill_mma_variant
 
@@ -10197,7 +12154,7 @@ class G13SparseColQLinear(nn.Module):
         *,
         group_size: int = Q8_GROUP_SIZE,
         bits: int = Q8_BITS,
-        decode_variant: str = "bal_b256_s4",
+        decode_variant: str | dict[int, str] = "tok_b128_s4_z2",
         prefill_mma_min_rows: int = 17,
         prefill_mma_variant: str = "auto",
     ) -> "G13SparseColQLinear":
@@ -10218,7 +12175,7 @@ class G13SparseColQLinear(nn.Module):
         cls,
         mod: nn.QuantizedLinear,
         *,
-        decode_variant: str = "bal_b256_s4",
+        decode_variant: str | dict[int, str] = "tok_b128_s4_z2",
         prefill_mma_min_rows: int = 17,
         prefill_mma_variant: str = "auto",
     ) -> "G13SparseColQLinear":
@@ -10239,12 +12196,17 @@ class G13SparseColQLinear(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         bias = dict.get(self, "bias")
         rows = _fast_m_rows(x)
-        if not self.training and x.dtype == _MX_BF16 and mx.default_device() == _MX_GPU:
+        if not self.training and x.dtype in _VALID_X_DECODE_DTYPES and mx.default_device() == _MX_GPU:
             if 1 <= rows <= MAX_SKINNY_Q8_M:
+                dv = (
+                    self._decode_variant.get(rows, "tok_b128_s4_z2")
+                    if isinstance(self._decode_variant, dict)
+                    else self._decode_variant
+                )
                 return q_sparse_col_gemv(
                     x, self.weight, self.scales, self.biases,
                     bias=bias, group_size=self.group_size, bits=self.bits,
-                    variant=self._decode_variant,
+                    variant=dv,
                 )
             if rows >= self._prefill_mma_min_rows:
                 return q_col_prefill_mma(
@@ -10252,8 +12214,8 @@ class G13SparseColQLinear(nn.Module):
                     bias=bias, group_size=self.group_size, bits=self.bits,
                     variant=self._prefill_mma_variant,
                 )
-        out = mx.quantized_matmul(
-            x, self.weight, scales=self.scales, biases=self.biases,
+        out = _qmm_safe(
+            x, self.weight, self.scales, self.biases,
             transpose=False, group_size=self.group_size, bits=self.bits, mode=self.mode,
         )
         return (out + bias) if bias is not None else out
@@ -10266,7 +12228,7 @@ def install_g13_sparse_col_w2(
     target_suffixes: tuple[str, ...] = (".w2",),
     bits: int = Q8_BITS,
     group_size: int = Q8_GROUP_SIZE,
-    decode_variant: str = "bal_b256_s4",
+    decode_variant: str | dict[int, str] = "tok_b128_s4_z2",
     prefill_mma_min_rows: int = 17,
     prefill_mma_variant: str = "auto",
     include_mtp: bool = False,
@@ -12977,6 +14939,9 @@ def warmup_m1max_q8_kernels(
     include_w17: bool = False,
     include_w18: bool = False,
     include_head_bmax: bool = False,
+    include_w19: bool = False,
+    include_w21: bool = False,
+    include_c26: bool = False,
 ) -> None:
     """Pre-compile Q8(gs=64) Metal PSOs once at load time (0 ms runtime JIT!)."""
     if mx.default_device() != mx.gpu:
@@ -13246,10 +15211,82 @@ def warmup_m1max_q8_kernels(
             outs.extend(q8_decode_head(xm_1k, w8_128, s_128, b_128, variant="r4_fpre_sp", return_bmax=True, bmax_block_size=32))
             outs.extend(q8_decode_head(xm_1k, w8_128, s_128, b_128, variant="m1_h2c_rx_v8_r4", return_bmax=True))
             outs.extend(q8_decode_head(xm_1k, w8_128, s_128, b_128, variant="m1_h2c_rx_v8_r4", return_bmax=True, bmax_block_size=32))
+    if include_w19:
+        w4_1k = mx.zeros((64, 128), dtype=mx.uint32)
+        w8_128 = mx.zeros((128, 256), dtype=mx.uint32)
+        s_1k = mx.ones((64, 16), dtype=mx.bfloat16)
+        b_1k = mx.zeros((64, 16), dtype=mx.bfloat16)
+        s_128 = mx.ones((128, 16), dtype=mx.bfloat16)
+        b_128 = mx.zeros((128, 16), dtype=mx.bfloat16)
+        wc8 = mx.zeros((256, 32), dtype=mx.uint32)
+        sc_c = mx.ones((256, 2), dtype=mx.bfloat16)
+        bc_c = mx.zeros((256, 2), dtype=mx.bfloat16)
+        for m_rows in (1, 2, 3, 4, 5):
+            xh_1k = mx.zeros((m_rows, 1024), dtype=mx.float16)
+            xh_256 = mx.zeros((m_rows, 256), dtype=mx.float16)
+            for dv in ("m1_h2c_r4", "m1_h2c_r4_s4", "m1_h2c_rx_v8_r4", "m1_h2c_rx_v8_r4_s4", "m1_h2c_rx_v8_r8", "m1_r4_qh16c"):
+                outs.append(skinny_q4_gemv(xh_1k, w4_1k, s_1k, b_1k, bits=4, variant=dv))
+                outs.append(skinny_q4_gemv(xh_1k, w8_128, s_128, b_128, bits=8, variant=dv))
+                outs.append(q8_gemv_crelu2(xh_1k, w4_1k, s_1k, b_1k, 16.0, bits=4, variant=dv, out_dtype=mx.float16))
+            outs.extend(q8_decode_head(xh_1k, w8_128, s_128, b_128, variant="r4_fpre_sp", return_bmax=True, bmax_block_size=32))
+            outs.extend(q8_decode_head(xh_1k, w8_128, s_128, b_128, variant="m1_h2c_rx_v8_r4", return_bmax=True, bmax_block_size=32))
+            for sv in W19_SPARSE_COL_VARIANTS:
+                outs.append(q_sparse_col_gemv(xh_256, wc8, sc_c, bc_c, bits=8, variant=sv))
+    if include_w21:
+        w4_1k = mx.zeros((64, 128), dtype=mx.uint32)
+        w8_1k = mx.zeros((128, 256), dtype=mx.uint32)
+        s_64 = mx.ones((64, 16), dtype=mx.bfloat16)
+        b_64 = mx.zeros((64, 16), dtype=mx.bfloat16)
+        s_128 = mx.ones((128, 16), dtype=mx.bfloat16)
+        b_128 = mx.zeros((128, 16), dtype=mx.bfloat16)
+        w8_768 = mx.zeros((64, 192), dtype=mx.uint32)
+        s_768 = mx.ones((64, 12), dtype=mx.bfloat16)
+        b_768 = mx.zeros((64, 12), dtype=mx.bfloat16)
+        for m_rows in (1, 2, 3, 4, 5):
+            xh_1k = mx.zeros((m_rows, 1024), dtype=mx.float16)
+            xb_1k = mx.zeros((m_rows, 1024), dtype=mx.bfloat16)
+            xh_768 = mx.zeros((m_rows, 768), dtype=mx.float16)
+            rm_64 = mx.zeros((m_rows, 64), dtype=mx.bfloat16)
+            for dv in W21_TRUNK_DECODE_VARIANTS:
+                outs.append(skinny_q4_gemv(xh_1k, w4_1k, s_64, b_64, bits=4, variant=dv))
+                outs.append(skinny_q4_gemv(xb_1k, w4_1k, s_64, b_64, bits=4, variant=dv))
+                outs.append(skinny_q4_gemv(xh_1k, w8_1k, s_128, b_128, bits=8, variant=dv))
+                outs.append(q8_gemv_crelu2(xh_1k, w4_1k, s_64, b_64, 16.0, bits=4, variant=dv, out_dtype=mx.float16))
+                outs.append(q8_gemv_crelu2(xh_1k, w8_1k, s_128, b_128, 16.0, bits=8, variant=dv, out_dtype=mx.float16))
+                outs.append(q8_gemv_add(xh_768, w8_768, s_768, b_768, rm_64, bits=8, variant=dv))
+            for hv in W21_HEAD_VARIANTS:
+                outs.append(q8_decode_head(xh_1k, w8_1k, s_128, b_128, variant=hv))
+                outs.extend(q8_decode_head(xh_1k, w8_1k, s_128, b_128, variant=hv, return_bmax=True, bmax_block_size=32))
+                outs.extend(q8_decode_head(xh_1k, w8_1k, s_128, b_128, variant=hv, return_bmax=True, bmax_block_size=128))
+    if include_c26:
+        w4_1k = mx.zeros((64, 128), dtype=mx.uint32)
+        w8_1k = mx.zeros((128, 256), dtype=mx.uint32)
+        s_64 = mx.ones((64, 16), dtype=mx.bfloat16)
+        b_64 = mx.zeros((64, 16), dtype=mx.bfloat16)
+        s_128 = mx.ones((128, 16), dtype=mx.bfloat16)
+        b_128 = mx.zeros((128, 16), dtype=mx.bfloat16)
+        w8_768 = mx.zeros((64, 192), dtype=mx.uint32)
+        s_768 = mx.ones((64, 12), dtype=mx.bfloat16)
+        b_768 = mx.zeros((64, 12), dtype=mx.bfloat16)
+        for m_rows in (1, 2, 3, 4, 5):
+            xb_1k = mx.zeros((m_rows, 1024), dtype=mx.bfloat16)
+            xb_768 = mx.zeros((m_rows, 768), dtype=mx.bfloat16)
+            rm_64 = mx.zeros((m_rows, 64), dtype=mx.bfloat16)
+            for dv in C26_FPRE_DECODE_VARIANTS:
+                outs.append(skinny_q4_gemv(xb_1k, w4_1k, s_64, b_64, bits=4, variant=dv))
+                outs.append(skinny_q4_gemv(xb_1k, w8_1k, s_128, b_128, bits=8, variant=dv))
+                outs.append(q8_gemv_crelu2(xb_1k, w4_1k, s_64, b_64, 16.0, bits=4, variant=dv, out_dtype=mx.bfloat16))
+                outs.append(q8_gemv_crelu2(xb_1k, w8_1k, s_128, b_128, 16.0, bits=8, variant=dv, out_dtype=mx.bfloat16))
+                outs.append(q8_gemv_add(xb_768, w8_768, s_768, b_768, rm_64, bits=8, variant=dv))
+            for hv in C26_FPRE_HEAD_VARIANTS:
+                outs.append(q8_decode_head(xb_1k, w8_1k, s_128, b_128, variant=hv))
+                outs.extend(q8_decode_head(xb_1k, w8_1k, s_128, b_128, variant=hv, return_bmax=True, bmax_block_size=32))
     mx.eval(*outs)
 
 
 __all__ = [
+    "C26_FPRE_DECODE_VARIANTS",
+    "C26_FPRE_HEAD_VARIANTS",
     "DEFAULT_G13_PREFILL_MIN_ROWS",
     "DEFAULT_G13_PREFILL_MMA_MIN_ROWS",
     "DEFAULT_G13_PREFILL_MODE",
@@ -13268,6 +15305,7 @@ __all__ = [
     "G13SparseColQLinear",
     "G13TrunkQ8Linear",
     "MAX_SKINNY_Q8_M",
+    "NATIVE_F16_TRUNK_DECODE_VARIANTS",
     "Q4_TRUNK_GROUPS_ENV",
     "Q4_TRUNK_GROUP_SUFFIXES",
     "Q8_BITS",
@@ -13303,6 +15341,12 @@ __all__ = [
     "W17_TRUNK_DECODE_VARIANTS",
     "W18_HEAD_VARIANTS",
     "W18_TRUNK_DECODE_VARIANTS",
+    "W19_SPARSE_COL_VARIANTS",
+    "W21_HEAD_VARIANTS",
+    "W21_M8_MMA_DECODE_VARIANTS",
+    "W21_PREDEQ_DECODE_VARIANTS",
+    "W21_RXW_DECODE_VARIANTS",
+    "W21_TRUNK_DECODE_VARIANTS",
     "add_rmsnorm_bf16",
     "dual_rmsnorm_q8_gemv",
     "g13_prefill_q8_matmul",

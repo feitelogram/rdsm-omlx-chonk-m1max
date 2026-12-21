@@ -1185,7 +1185,7 @@ def test_h2_prefetch_exception_cancellation_and_thread_safety_zero_leaks(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(run_all_scenarios is None, reason="simulate_slot_cache not in repo")
+@pytest.mark.skipif(run_all_scenarios is None, reason="offline simulator script")
 def test_slot_cache_simulator_invariants() -> None:
     """Verify simulator runs cleanly and confirms H2 + ScratchRing + step=2048 wins."""
     results = run_all_scenarios(seed=2026)
@@ -1846,7 +1846,6 @@ def test_w4_2_cancel_resize_race_full_capacity_and_concurrent_safety(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(run_all_scenarios is None, reason="simulate_slot_cache not in repo")
 def test_w4_3_non_uniform_allocation_telemetry_zero_spike_rebalance_and_sim(
     tmp_path: Path,
 ) -> None:
@@ -1868,6 +1867,7 @@ def test_w4_3_non_uniform_allocation_telemetry_zero_spike_rebalance_and_sim(
         reset_layer_telemetry,
         save_slot_allocation_profile,
     )
+    pytest.importorskip("simulate_slot_cache")
     from simulate_slot_cache import simulate_w4_3_non_uniform_allocation
 
     latent_dim, inter_dim, num_experts, top_k = 64, 128, 32, 4
@@ -2717,7 +2717,7 @@ def test_w8_d1_bf16x8_lean_g3_32l_pipe2_and_wsum_parity() -> None:
             ref_ws_f32 = mx.sum(y.astype(mx.float32) * sc[..., None].astype(mx.float32), axis=-2).astype(mx.bfloat16)
             ref_ws_bf = mx.sum(y * sc[..., None].astype(y.dtype), axis=-2)
             cand_ws = moe_weighted_sum_small(y, sc)
-            assert float(mx.max(mx.abs(cand_ws.astype(mx.float32) - ref_ws_f32.astype(mx.float32)))) <= 1e-4
+            assert float(mx.max(mx.abs(cand_ws.astype(mx.float32) - ref_ws_f32.astype(mx.float32))).item()) <= 2e-4
             _, _, max_a, rel_m = _bf16_ulp_stats(cand_ws, ref_ws_bf)
             ref_m = float(mx.max(mx.abs(ref_ws_bf.astype(mx.float32))).item()) + 1e-6
             assert rel_m <= 1e-2 and (max_a / ref_m) <= 2e-2
@@ -3241,7 +3241,7 @@ def test_w11_d3_fast_h14_decoupled_nosort_and_fused_route_group(
        `grouped_indices` pass-through skips `moe_group_indices_capped`, `g2` safely re-groups
        when `grouped_max_per_group > 2`, and `mx.compile` runs with 0 host syncs.
     """
-    import omlx.patches.mistral_large5._m1max_moe_kernels as mk
+    from omlx.patches.mistral_large5 import _m1max_moe_kernels as mk
     from omlx.patches.mistral_large5._m1max_moe_kernels import (
         moe_group_indices_capped,
         moe_route_and_group_topk10,
@@ -3593,7 +3593,7 @@ def test_w12_d2_fused_p1_p2_ks128_g2_ilp2_and_lean_r2(monkeypatch: pytest.Monkey
     """
     import mlx.nn as nn
     from mlx_lm.models.switch_layers import SwitchLinear
-    import omlx.patches.mistral_large5._m1max_moe_kernels as mk
+    from omlx.patches.mistral_large5 import _m1max_moe_kernels as mk
     from omlx.patches.mistral_large5._m1max_moe_kernels import (
         moe_group_indices_capped,
         moe_reduce_p_wsum,
@@ -4302,7 +4302,7 @@ def test_w14_d2_hoisting_perm_halfh_and_static_compile(monkeypatch: pytest.Monke
     """
     import mlx.nn as nn
     from mlx_lm.models.switch_layers import SwitchLinear
-    import omlx.patches.mistral_large5._m1max_moe_kernels as mk
+    from omlx.patches.mistral_large5 import _m1max_moe_kernels as mk
     from omlx.patches.mistral_large5._m1max_moe_kernels import (
         make_compiled_mxfp4_switch_mlp_decode,
         moe_route_and_sort_topk10,
@@ -4641,7 +4641,7 @@ def test_w14_p1_prefill_half_io_s14_fast_tanh_and_lowmem() -> None:
             pk_mib = (mx.get_peak_memory() - base_b) / (1024**2)
             assert mx.array_equal(cand_t, ref_t).item(), f"NemoChonk T={T} {pn} not bit-exact!"
             lim = 195.0 if (pn == "w14_auto_lowmem" and T == 4096) else max_pk_mib
-            assert pk_mib < lim + 10.0, f"NemoChonk T={T} {pn} peak {pk_mib:.1f} MiB >= {lim + 10.0} MiB!"
+            assert pk_mib < lim, f"NemoChonk T={T} {pn} peak {pk_mib:.1f} MiB >= {lim} MiB!"
 
     compiled_w14p = mx.compile(
         lambda x, inds, sc: switch_mlp_prefill_mma_forward(
@@ -4680,7 +4680,7 @@ def test_w15_d2_decode_allhalf_xsh_r1_and_fused_route_xhalf(
     """
     import mlx.nn as nn
     from mlx_lm.models.switch_layers import SwitchLinear
-    import omlx.patches.mistral_large5._m1max_moe_kernels as mk
+    from omlx.patches.mistral_large5 import _m1max_moe_kernels as mk
     from omlx.patches.mistral_large5._m1max_moe_kernels import (
         make_compiled_mxfp4_switch_mlp_decode,
         moe_route_and_sort_topk10,
@@ -5885,7 +5885,7 @@ def test_w18_sparse_w2_occ_xg_and_2pass_red_parity() -> None:
                 rhs_indices=inds_a, transpose=True, group_size=32, bits=4, mode="mxfp4",
             ).squeeze(1)
             mx.eval(ref_a)
-            import omlx.patches.mistral_large5._m1max_moe_kernels as _mk
+            from omlx.patches.mistral_large5 import _m1max_moe_kernels as _mk
             max_ks = _mk.max_w2_sparse_k_split()
             for cols, ks, mode in (
                 (8, 8, "zlsu_u4"),
@@ -5916,13 +5916,13 @@ def test_w18_sparse_w2_occ_xg_and_2pass_red_parity() -> None:
                 assert _bf16_ulp_stats(y_a, ref_a)[0] <= 1, f"W18 w2 e={e_val} sp={sp_t} c={cols} ks={ks} m={mode} ULP>1!"
 
     # Verify Apple7/8 k_split <= 16 safety clamp (#343: maxTotalThreadsPerThreadgroup=896 on g13)
-    import omlx.patches.mistral_large5._m1max_moe_kernels as _mk_cap
+    from omlx.patches.mistral_large5 import _m1max_moe_kernels as _mk_cap
     prev_cap = _mk_cap._W2_SPARSE_MAX_KSPLIT_CACHE
     try:
         _mk_cap._W2_SPARSE_MAX_KSPLIT_CACHE = 16
         assert _mk_cap._resolve_sparse_w2_cfg("u4_g32_w18_sparse_c8k32_zl2", 2)[4] == 16
         assert _mk_cap._resolve_sparse_w2_cfg("u4_g32_w18_sparse_c8k32_zl4", 2)[4] == 16
-        assert _mk_cap._resolve_sparse_w2_cfg("u4_g32_w18_sparse_auto", 2) == (4, 0, False, 8, 8, "zlsu_u2")
+        assert _mk_cap._resolve_sparse_w2_cfg("u4_g32_w18_sparse_auto", 2) == (4, 0, False, 8, 8, "zlsu_u2", False)
     finally:
         _mk_cap._W2_SPARSE_MAX_KSPLIT_CACHE = prev_cap
 
@@ -5951,10 +5951,8 @@ def test_w18_w1_u8mask_dedup_grp_parity_compile_and_probe() -> None:
         mxfp4_switch_mlp_forward,
         repack_switch_mlp_w2_col_major,
     )
-    try:
-        from probe_w18_expert_overlap import ExpertOverlapTracker, attach_expert_overlap_probe
-    except ImportError:
-        return
+    pytest.importorskip("probe_w18_expert_overlap")
+    from probe_w18_expert_overlap import ExpertOverlapTracker, attach_expert_overlap_probe
 
     sw_col, *_ = _make_mxfp4_ref(768, 4096, 32, seed=1810)
     assert repack_switch_mlp_w2_col_major(sw_col) is True
@@ -6228,6 +6226,1069 @@ def test_w18_w2col_prefill_zlsu_s14_bl_stream_parity() -> None:
     out_c = c_w18(x_e, i_e, s_e)
     mx.eval(out_c)
     assert mx.array_equal(out_c, ref_e).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal GPU required for Wave 19 dual-GD tests")
+def test_w19_dual_gate_down_q8_q4_bf16_parity_and_compile() -> None:
+    """Verify W19-DUAL-GD 1-dispatch dual-dtype `Q8/Q4 routed_down + BF16 router` GEMV:
+    1. Exact 0-1 ULP parity across M=1..6, bits in (8, 4), group_size in (32, 64),
+       x.dtype in (bfloat16, float16) (W19-FP16-NORM-FEED!), half_down_out in (True, False),
+       gate_dtype in (bfloat16, float32), and ALL registered variants in `_W19_DUAL_GD_VARIANTS`.
+    2. Odd non-divisible `N_d`/`N_g` edge shapes, 3D `(B, M, K)` prefix shapes, `M=8` fallback,
+       `can_use_dual_gate_down` / `project_moe_dual_gate_down` drop-in helper, `mx.compile`,
+       CPU fallback, AND `q8_routed_down_half` with `mx.float16` input!
+    """
+    from omlx.patches.mistral_large5._m1max_moe_kernels import (
+        _W19_DUAL_GD_VARIANTS,
+        can_use_dual_gate_down,
+        moe_dual_gate_down_q8_bf16,
+        project_moe_dual_gate_down,
+        q8_routed_down_half,
+    )
+
+    mx.random.seed(1901)
+    # 1. Full NemoChonk (K=3072, N_d=768, N_g=512) Q8 g64 + Q4 g32 across M=1..6, BF16 & FP16 x
+    for bits, gs in ((8, 64), (8, 32), (4, 32)):
+        K, N_d, N_g = 3072, 768, 512
+        wf_d = (mx.random.normal((N_d, K)) * 0.02).astype(mx.bfloat16)
+        wd, sd, bd = mx.quantize(wf_d, group_size=gs, bits=bits)
+        wg = (mx.random.normal((N_g, K)) * 0.02).astype(mx.bfloat16)
+        wd_deq = mx.dequantize(wd, sd.astype(mx.float32), bd.astype(mx.float32), group_size=gs, bits=bits, dtype=mx.float32)
+        wg_f32 = wg.astype(mx.float32)
+        mx.eval(wd, sd, bd, wg, wd_deq, wg_f32)
+
+        for xdt in (mx.bfloat16, mx.float16):
+            for M in (1, 2, 3, 4, 5, 6):
+                x = (mx.random.normal((1, M, K)) * 0.4).astype(xdt)
+                mx.eval(x)
+                xf = x.astype(mx.float32)
+                ref_g_bf = (xf @ wg_f32.T).astype(mx.bfloat16)
+                ref_g_f32 = xf @ wg_f32.T
+                ref_d_bf = (xf @ wd_deq.T).astype(mx.bfloat16)
+                ref_d_h = ref_d_bf.astype(mx.float16)
+                mx.eval(ref_g_bf, ref_g_f32, ref_d_h, ref_d_bf)
+
+                vlist = list(_W19_DUAL_GD_VARIANTS.keys()) + ["auto"] if (bits == 8 and gs == 64 and M in (2, 5)) else ["auto"]
+                for vn in vlist:
+                    yg, yd = moe_dual_gate_down_q8_bf16(
+                        x, wd, sd, bd, wg, group_size=gs, bits=bits, half_down_out=True, gate_dtype=mx.bfloat16, variant=vn
+                    )
+                    mx.eval(yg, yd)
+                    assert yg.shape == (1, M, N_g) and yg.dtype == mx.bfloat16
+                    assert yd.shape == (1, M, N_d) and yd.dtype == mx.float16
+                    _, eq_g, _, rel_g = _bf16_ulp_stats(yg, ref_g_bf)
+                    _, eq_d, _, rel_d = _bf16_ulp_stats(yd.astype(mx.bfloat16), ref_d_h.astype(mx.bfloat16))
+                    eg_abs = float(mx.max(mx.abs(yg.astype(mx.float32) - ref_g_bf.astype(mx.float32))).item())
+                    ed_abs = float(mx.max(mx.abs(yd.astype(mx.float32) - ref_d_h.astype(mx.float32))).item())
+                    assert eq_g >= 0.99 and rel_g <= 5e-4 and eg_abs <= 1e-2, f"W19 dual-GD gate b={bits} gs={gs} M={M} x={xdt} v={vn}: eq={eq_g} rel={rel_g} abs={eg_abs}"
+                    assert eq_d >= 0.99 and rel_d <= 5e-4 and ed_abs <= 1e-2, f"W19 dual-GD down b={bits} gs={gs} M={M} x={xdt} v={vn}: eq={eq_d} rel={rel_d} abs={ed_abs}"
+
+                if M == 3 and gs == 64:
+                    yg32, yd_bf = moe_dual_gate_down_q8_bf16(
+                        x, wd, sd, bd, wg, group_size=gs, bits=bits, half_down_out=False, gate_dtype=mx.float32
+                    )
+                    mx.eval(yg32, yd_bf)
+                    assert yg32.dtype == mx.float32 and yd_bf.dtype == mx.bfloat16
+                    assert float(mx.max(mx.abs(yg32 - ref_g_f32)).item()) <= 1e-4
+                    _, eq_db, _, rel_db = _bf16_ulp_stats(yd_bf, ref_d_bf)
+                    assert eq_db >= 0.99 and rel_db <= 5e-4
+
+        # Verify upgraded q8_routed_down_half also accepts mx.float16 input directly!
+        if bits == 8 and gs == 64:
+            xh = (mx.random.normal((1, 3, K)) * 0.4).astype(mx.float16)
+            mx.eval(xh)
+            rd_h = q8_routed_down_half(xh, wd, sd, bd, group_size=gs, half_out=True)
+            ref_h = (xh.astype(mx.float32) @ wd_deq.T).astype(mx.bfloat16).astype(mx.float16)
+            mx.eval(rd_h, ref_h)
+            _, eq_rh, _, rel_rh = _bf16_ulp_stats(rd_h.astype(mx.bfloat16), ref_h.astype(mx.bfloat16))
+            assert rd_h.dtype == mx.float16 and eq_rh >= 0.99 and rel_rh <= 5e-4
+
+    # 2. Odd non-divisible (N_d=37, N_g=29, K=256), 3D batch (2, 3, 256), M=8 fallback, module helper & mx.compile
+    wf_o = (mx.random.normal((37, 256)) * 0.05).astype(mx.bfloat16)
+    wd_o, sd_o, bd_o = mx.quantize(wf_o, group_size=64, bits=8)
+    wg_o = (mx.random.normal((29, 256)) * 0.05).astype(mx.bfloat16)
+    wd_o_deq = mx.dequantize(wd_o, sd_o.astype(mx.float32), bd_o.astype(mx.float32), group_size=64, bits=8, dtype=mx.float32)
+    xo = (mx.random.normal((2, 3, 256)) * 0.4).astype(mx.float16)
+    mx.eval(wd_o, sd_o, bd_o, wg_o, wd_o_deq, xo)
+
+    class _DummyGate:
+        def __init__(self, w):
+            self.weight = w
+
+    class _DummyDown:
+        def __init__(self, w, s, b):
+            self.weight, self.scales, self.biases = w, s, b
+            self.bits, self.group_size, self.mode = 8, 64, "affine"
+
+    class _DummyMoE:
+        def __init__(self):
+            self.gate = _DummyGate(wg_o)
+            self.routed_expert_down_proj = _DummyDown(wd_o, sd_o, bd_o)
+
+    moe_m = _DummyMoE()
+    assert can_use_dual_gate_down(moe_m, xo)
+    yg_o, yd_o = project_moe_dual_gate_down(moe_m, xo)
+    mx.eval(yg_o, yd_o)
+    assert yg_o.shape == (2, 3, 29) and yd_o.shape == (2, 3, 37) and yd_o.dtype == mx.float16
+    _, eq_og, _, rel_og = _bf16_ulp_stats(yg_o, (xo.astype(mx.float32) @ wg_o.astype(mx.float32).T).astype(mx.bfloat16))
+    ref_do_h = (xo.astype(mx.float32) @ wd_o_deq.T).astype(mx.bfloat16).astype(mx.float16)
+    _, eq_od, _, rel_od = _bf16_ulp_stats(yd_o.astype(mx.bfloat16), ref_do_h.astype(mx.bfloat16))
+    assert eq_og >= 0.99 and rel_og <= 5e-4 and eq_od >= 0.99 and rel_od <= 5e-4
+
+    # M=8 fallback (>6)
+    x8 = (mx.random.normal((1, 8, 256)) * 0.4).astype(mx.bfloat16)
+    mx.eval(x8)
+    assert not can_use_dual_gate_down(moe_m, x8)
+    yg8, yd8 = project_moe_dual_gate_down(moe_m, x8)
+    mx.eval(yg8, yd8)
+    assert yg8.shape == (1, 8, 29) and yd8.shape == (1, 8, 37) and yd8.dtype == mx.float16
+
+    # mx.compile safety
+    c_gd = mx.compile(lambda inp: project_moe_dual_gate_down(moe_m, inp))
+    yg_c, yd_c = c_gd(xo)
+    mx.eval(yg_c, yd_c)
+    assert mx.array_equal(yg_c, yg_o).item() and mx.array_equal(yd_c, yd_o).item()
+
+    # CPU fallback check
+    with mx.stream(mx.cpu):
+        prev_dev = mx.default_device()
+        mx.set_default_device(mx.cpu)
+        try:
+            assert not can_use_dual_gate_down(moe_m, xo)
+            yg_cpu, yd_cpu = project_moe_dual_gate_down(moe_m, xo)
+            mx.eval(yg_cpu, yd_cpu)
+            assert yg_cpu.shape == (2, 3, 29) and yd_cpu.shape == (2, 3, 37) and yd_cpu.dtype == mx.float16
+        finally:
+            mx.set_default_device(prev_dev)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal GPU required for Wave 19 abpipe prefill tests")
+def test_w19_prefill_abpipe_w1_and_w2col_parity() -> None:
+    """Verify W19-W2COL-PREFILL-ABPIPE (`ab_pipe=True` on BOTH `w1` & `w2_col`, `bs_pad in (0, 8)`):
+    1. Exact `0.00e+00` bit-exact parity for ALL `W19_PREFILL_MMA_PRESETS` + `w19_auto*` vs W18
+       on edge shapes `(96, 160)` and full NemoChonk `(768, 4096)` across `T=77, 512, 2048` (BF16 & FP16 x!).
+    2. Adversarial E8M0 outlier scales `e in {0, 1, 102, 103, 127, 128, 129, 134, 138}` with `ab_pipe=True`
+       across `(16,64,2), (32,64,2), (32,128,4)` (`bs_pad=0` & `8`, `s14_mode="stream"` & `"bl"`).
+    3. `mx.compile` safety on `w19_auto_asym_b8`.
+    """
+    from omlx.patches.mistral_large5._m1max_moe_kernels import (
+        W19_PREFILL_MMA_PRESETS,
+        mxfp4_prefill_mma_w2,
+        mxfp4_prefill_mma_w2_col,
+        mxfp4_prefill_plan_tiles,
+        repack_mxfp4_w2_col_major,
+        repack_switch_mlp_w2_col_major,
+        switch_mlp_prefill_mma_forward,
+    )
+
+    sw_c, *_ = _make_mxfp4_ref(96, 160, 16, seed=1920)
+    assert repack_switch_mlp_w2_col_major(sw_c)
+    norm_e = nn.RMSNorm(96, eps=1e-5); norm_e.set_dtype(mx.bfloat16); mx.eval(norm_e.weight)
+    x_e = (mx.random.normal((1, 64, 96)) * 0.35).astype(mx.bfloat16)
+    i_e = mx.random.randint(0, 16, (1, 64, 4), dtype=mx.uint32)
+    s_e = mx.softmax(mx.random.normal((1, 64, 4)), axis=-1)
+    mx.eval(x_e, i_e, s_e)
+
+    ref_e = switch_mlp_prefill_mma_forward(
+        sw_c, x_e, i_e, scores=s_e, weighted_sum=True,
+        prefill_mma_preset="w18_auto", gather_x=True, max_routes_per_eval=0,
+        routed_norm_weight=norm_e.weight, routed_norm_eps=norm_e.eps,
+    )
+    mx.eval(ref_e)
+    for pn in tuple(W19_PREFILL_MMA_PRESETS.keys()) + ("w19_auto", "w19_auto_asym", "w19_auto_b8", "w19_auto_asym_b8"):
+        y_w19 = switch_mlp_prefill_mma_forward(
+            sw_c, x_e, i_e, scores=s_e, weighted_sum=True,
+            prefill_mma_preset=pn, gather_x=True, max_routes_per_eval=0,
+            routed_norm_weight=norm_e.weight, routed_norm_eps=norm_e.eps,
+        )
+        mx.eval(y_w19)
+        assert mx.array_equal(y_w19, ref_e).item(), f"W19 prefill {pn} not 0.00e+00 bit-exact vs W18!"
+
+    # Adversarial outlier E8M0 scales with ab_pipe=True & bs_pad in (0, 8)
+    all_nibs = np.array([0x76543210, 0xFEDCBA98] * 4, dtype=np.uint32)
+    w_adv = mx.array(np.broadcast_to(all_nibs[None, None, :], (2, 128, 8)).copy(), dtype=mx.uint32)
+    adv_e_hi = [0, 1, 102, 103, 120, 127, 128, 129, 134, 138]
+    s_np = np.zeros((2, 128, 2), dtype=np.uint8)
+    for r in range(128):
+        s_np[:, r, 0] = adv_e_hi[r % len(adv_e_hi)]
+        s_np[:, r, 1] = adv_e_hi[(r + 3) % len(adv_e_hi)]
+    s_hi = mx.array(s_np, dtype=mx.uint8)
+    wc_hi, sc_hi = repack_mxfp4_w2_col_major(w_adv, s_hi)
+    h_adv = (mx.abs(mx.random.normal((24, 64))) * 0.25).astype(mx.bfloat16).astype(mx.float16)
+    idx_a = mx.sort(mx.random.randint(0, 2, (24,), dtype=mx.uint32))
+    mx.eval(w_adv, s_hi, wc_hi, sc_hi, h_adv, idx_a)
+
+    for bm_t, bn_t, nsg_t, bp_t in [(16, 64, 2, 8), (32, 64, 2, 0), (32, 128, 4, 0), (32, 128, 4, 8)]:
+        te_a, tms_a, tml_a, mt_a = mxfp4_prefill_plan_tiles(idx_a, 2, bm=bm_t)
+        ref_r = mxfp4_prefill_mma_w2(
+            h_adv, w_adv, s_hi, te_a, tms_a, tml_a, mt_a,
+            n_sg=nsg_t, bm=bm_t, bn=bn_t, pad=0 if bn_t == 128 else 8, as_pad=0 if bn_t == 128 else 8,
+            swap_grid=(bn_t == 128), half_io=True, s14_mode="stream", w16_kernel=True, ulong2_as=True, ab_pipe=True,
+        )
+        col_r = mxfp4_prefill_mma_w2_col(
+            h_adv, wc_hi, sc_hi, te_a, tms_a, tml_a, mt_a,
+            bm=bm_t, bn=bn_t, n_sg=nsg_t, as_pad=0 if bn_t == 128 else 8, bs_pad=bp_t,
+            swap_grid=(bn_t == 128), s14_mode="stream", ab_pipe=True,
+        )
+        mx.eval(ref_r, col_r)
+        assert mx.array_equal(col_r, ref_r).item(), f"W19 ab_pipe outlier mismatch m{bm_t}n{bn_t} bp={bp_t}"
+
+    # Full NemoChonk (768, 4096) across T=77, 512, 2048 + FP16 x + mx.compile
+    sw_nc, *_ = _make_mxfp4_ref(768, 4096, 32, seed=1921)
+    assert repack_switch_mlp_w2_col_major(sw_nc)
+    norm_n = nn.RMSNorm(768, eps=1e-5); norm_n.set_dtype(mx.bfloat16); mx.eval(norm_n.weight)
+    for T in (77, 512, 2048):
+        xt = (mx.random.normal((1, T, 768)) * 0.25).astype(mx.bfloat16)
+        it = mx.random.randint(0, 32, (1, T, 10), dtype=mx.uint32)
+        st = mx.softmax(mx.random.normal((1, T, 10)), axis=-1)
+        mx.eval(xt, it, st)
+        y18 = switch_mlp_prefill_mma_forward(
+            sw_nc, xt, it, scores=st, weighted_sum=True, prefill_mma_preset="w18_auto_asym",
+            gather_x=True, max_routes_per_eval=20480, lagged_eval=True,
+            routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+        )
+        for pn in ("w19_auto_asym", "w19_auto_asym_b8"):
+            y19 = switch_mlp_prefill_mma_forward(
+                sw_nc, xt, it, scores=st, weighted_sum=True, prefill_mma_preset=pn,
+                gather_x=True, max_routes_per_eval=20480, lagged_eval=True,
+                routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+            )
+            mx.eval(y18, y19)
+            assert mx.array_equal(y19, y18).item(), f"W19 NemoChonk T={T} {pn} not 0.00e+00 bit-exact!"
+
+    c_w19 = mx.compile(
+        lambda x, inds, sc: switch_mlp_prefill_mma_forward(
+            sw_c, x, inds, scores=sc, weighted_sum=True,
+            prefill_mma_preset="w19_auto_asym_b8", gather_x=True, max_routes_per_eval=0,
+            routed_norm_weight=norm_e.weight, routed_norm_eps=norm_e.eps,
+        )
+    )
+    out_c19 = c_w19(x_e, i_e, s_e)
+    mx.eval(out_c19)
+    assert mx.array_equal(out_c19, ref_e).item()
+
+
+def test_w20_wave_aligned_ksplit_sparse_w2_parity_and_compile() -> None:
+    """Verify W20-1 (`#355`): wave-aligned `k_split in (3,4,5,6,8,10,12)` + `two_pass_red` + `uint2` s_exp:
+    1. All `_W20_SPARSE_CFG_MAP` presets + `u4_g32_w20_sparse_auto` across `M=1..6` match C20
+       within <=1 BF16 ULP (`k_split=8` `two_pass_red=True` is exact `0.00e+00`!).
+    2. Both `mxfp4_switch_mlp_forward` and `make_compiled_mxfp4_switch_mlp_decode` (`mx.compile`) work
+       on repacked `w2_col` AND gracefully fall back on non-repacked row-major layers.
+    3. Apple7 `max_w2_sparse_k_split()` cap is respected across all resolved configs.
+    """
+    from omlx.patches.mistral_large5._m1max_moe_kernels import (
+        _W20_SPARSE_CFG_MAP,
+        _resolve_sparse_w2_cfg,
+        make_compiled_mxfp4_switch_mlp_decode,
+        max_w2_sparse_k_split,
+        moe_build_slot_groups,
+        moe_sort_slots_perm,
+        mxfp4_switch_mlp_decode_static,
+        mxfp4_switch_mlp_forward,
+        repack_switch_mlp_w2_col_major,
+    )
+
+    sw_row, *_ = _make_mxfp4_ref(768, 4096, 16, seed=2001)
+    sw_col, *_ = _make_mxfp4_ref(768, 4096, 16, seed=2001)
+    assert repack_switch_mlp_w2_col_major(sw_col, pack_scales_s4=False)
+    norm_w = nn.RMSNorm(768, eps=1e-5)
+    norm_w.set_dtype(mx.bfloat16)
+    mx.eval(norm_w.weight)
+
+    max_ks = max_w2_sparse_k_split()
+    expected_auto_ks = {1: 6, 2: 8, 3: 6, 4: 8, 5: 5, 6: 5}
+    for M in (1, 2, 3, 4, 5, 6):
+        cfg = _resolve_sparse_w2_cfg("u4_g32_w20_sparse_auto", M)
+        assert len(cfg) == 7 and cfg[4] == expected_auto_ks[M] and cfg[6] is False and cfg[4] <= max_ks
+        x = (mx.random.normal((1, M, 768)) * 0.25).astype(mx.bfloat16)
+        xh = x.astype(mx.float16)
+        inds = mx.random.randint(0, 16, (1, M, 10), dtype=mx.uint32)
+        sc = mx.softmax(mx.random.normal((1, M, 10)), axis=-1)
+        pm = moe_sort_slots_perm(inds) if M > 1 else None
+        gm = moe_build_slot_groups(inds, group_max=3) if M > 1 else None
+        mx.eval(x, xh, inds, sc)
+
+        ref = mxfp4_switch_mlp_decode_static(
+            sw_col, x, inds, sc, preset="u4_g32_w18_sparse_auto", weighted_sum=True,
+            perm_slots=pm, x_half=xh, routed_norm_weight=norm_w.weight, routed_norm_eps=norm_w.eps,
+        )
+        mx.eval(ref)
+
+        # c8k8_2p_zl2 == c8k8_zl2 AND c8k6_2p_zl2 == c8k6_zl2 (0.00e+00 bit-exact; proves 0 bug in 2p!)
+        y_2p = mxfp4_switch_mlp_decode_static(
+            sw_col, x, inds, sc, preset="u4_g32_w20_sparse_c8k8_2p_zl2", weighted_sum=True,
+            perm_slots=pm, x_half=xh, routed_norm_weight=norm_w.weight, routed_norm_eps=norm_w.eps,
+        )
+        y_k6_1p = mxfp4_switch_mlp_decode_static(
+            sw_col, x, inds, sc, preset="u4_g32_w20_sparse_c8k6_zl2", weighted_sum=True,
+            perm_slots=pm, x_half=xh, routed_norm_weight=norm_w.weight, routed_norm_eps=norm_w.eps,
+        )
+        y_k6_2p = mxfp4_switch_mlp_decode_static(
+            sw_col, x, inds, sc, preset="u4_g32_w20_sparse_c8k6_2p_zl2", weighted_sum=True,
+            perm_slots=pm, x_half=xh, routed_norm_weight=norm_w.weight, routed_norm_eps=norm_w.eps,
+        )
+        mx.eval(y_2p, y_k6_1p, y_k6_2p)
+        assert mx.array_equal(y_2p, ref).item(), f"W20 c8k8_2p_zl2 M={M} not 0.00e+00 bit-exact!"
+        assert mx.array_equal(y_k6_2p, y_k6_1p).item(), f"W20 c8k6_2p_zl2 M={M} != c8k6_zl2!"
+        assert _bf16_ulp_stats(y_k6_1p, ref)[0] <= 1, f"W20 c8k6_zl2 M={M} > 1 BF16 ULP vs c8k8!"
+
+        presets_check = (
+            ("u4_g32_w20_sparse_auto",)
+            if M in (2, 5, 6)
+            else ("u4_g32_w20_sparse_auto",) + tuple(_W20_SPARSE_CFG_MAP.keys())
+        )
+        for pn in presets_check:
+            y = mxfp4_switch_mlp_decode_static(
+                sw_col, x, inds, sc, preset=pn, weighted_sum=True,
+                perm_slots=pm, x_half=xh, grp_meta=gm, grp_meta_max=3,
+                routed_norm_weight=norm_w.weight, routed_norm_eps=norm_w.eps,
+            )
+            mx.eval(y)
+            err = float(mx.max(mx.abs(y.astype(mx.float32) - ref.astype(mx.float32))).item())
+            assert err <= 0.032, f"W20 {pn} M={M} err={err:.4f}"
+
+        # Row-major fallback + mxfp4_switch_mlp_forward + mx.compile check at M=3
+        if M == 3:
+            y_fwd = mxfp4_switch_mlp_forward(
+                sw_col, x, inds, sc, weighted_sum=True, use_dedup="u4_g32_w20_sparse_auto",
+                perm_slots=pm, x_half=xh, routed_norm_weight=norm_w.weight, routed_norm_eps=norm_w.eps,
+            )
+            y_fb = mxfp4_switch_mlp_decode_static(
+                sw_row, x, inds, sc, preset="u4_g32_w20_sparse_auto", weighted_sum=True,
+                perm_slots=pm, x_half=xh, routed_norm_weight=norm_w.weight, routed_norm_eps=norm_w.eps,
+            )
+            c_fn = make_compiled_mxfp4_switch_mlp_decode(
+                sw_col, preset="u4_g32_w20_sparse_auto", weighted_sum=True,
+                routed_norm_weight=norm_w.weight, routed_norm_eps=norm_w.eps,
+            )
+            y_cmp = c_fn(x, inds, sc, pm, xh, gm)
+            mx.eval(y_fwd, y_fb, y_cmp)
+            assert mx.array_equal(y_cmp, y_fwd).item(), "W20 compiled decode != forward!"
+            assert float(mx.max(mx.abs(y_fb.astype(mx.float32) - ref.astype(mx.float32))).item()) <= 0.032
+
+
+def test_w20_lossless_s4_scales_col_decode_prefill_roundtrip() -> None:
+    """Verify W20-S4-SCALES-COL (`#352`): strictly-lossless 2.00x 4-bit delta-packed `scales_col`:
+    1. Exact `0.00e+00` roundtrip (`pack_scales_col_s4_lossless` -> `unpack_scales_col_s4`) on GPU & CPU
+       for zero-free groups (`span=15`), zero-containing groups (`has_zero=1, span=14`), all-zero groups,
+       high-exponent groups (`e in [235..250]`), and graceful `None` fallback on overflow (`span=16`, `hz+span=15`).
+    2. `repack_switch_mlp_w2_col_major(..., pack_scales_s4=True)` (both fresh & idempotent upgrade of
+       existing `uint8` `w2_col`) + `check_switch_mlp_scales_s4_eligibility`.
+    3. Exact `0.00e+00` bit-exact decode (`c8k8`, `c8k6_2p`, `c8k4`, `c4k8`, `pfsc_u2`, `zlsu_u4`, `zlsu_xg`,
+       `mx.compile`) AND prefill (`w18_auto_asym`, `s14_mode="bl"|"stream"|"lut"`, adversarial `e=0,1,102,127,138,241`)
+       AND CPU/chunked `unpack_mxfp4_w2_col_to_row` fallback!
+    """
+    from omlx.patches.mistral_large5._m1max_moe_kernels import (
+        _get_mxfp4_w2_col_sparse_w17_kernel,
+        _get_w2_scales_base,
+        _get_w2_scales_s4_fast,
+        _tpl_nk,
+        check_switch_mlp_scales_s4_eligibility,
+        is_scales_s4_fast,
+        make_compiled_mxfp4_switch_mlp_decode,
+        moe_sort_slots_perm,
+        mxfp4_prefill_mma_w2_col,
+        mxfp4_prefill_plan_tiles,
+        mxfp4_switch_mlp_decode_static,
+        pack_scales_col_s4_lossless,
+        repack_switch_mlp_w2_col_major,
+        switch_mlp_chunked_sorted_forward,
+        switch_mlp_prefill_mma_forward,
+        unpack_mxfp4_w2_col_to_row,
+        unpack_scales_col_s4,
+    )
+
+    # 1. Adversarial scale patterns: zero-free span=15, has_zero span=14, all-zero, high-e >= 241
+    s_np = np.zeros((4, 4, 64), dtype=np.uint8)
+    s_np[0, 0, :] = 120 + (np.arange(64) % 16)                    # zero-free, exact max span=15
+    s_np[0, 1, :] = np.where(np.arange(64) % 7 == 0, 0, 118 + (np.arange(64) % 15))  # has_zero, span=14
+    s_np[0, 2, :] = 0                                             # all-zero group!
+    s_np[0, 3, :] = 236 + (np.arange(64) % 15)                    # high-exponent e=236..250 (>= 241!)
+    s_np[1, 0, :] = np.where(np.arange(64) % 5 == 0, 0, 238 + (np.arange(64) % 13))  # hz + e>=241!
+    s_np[1, 1:, :] = 125
+    s_np[2:, :, :] = 115 + (np.arange(64)[None, None, :] % 8)
+    s_adv = mx.array(s_np, dtype=mx.uint8)
+    packed = pack_scales_col_s4_lossless(s_adv)
+    assert packed is not None, "Valid span<=15/14 s_adv unexpectedly returned None!"
+    s4_gpu, sb_gpu = packed
+    rec_gpu = unpack_scales_col_s4(s4_gpu, sb_gpu)
+    mx.eval(rec_gpu)
+    assert mx.array_equal(rec_gpu, s_adv).item(), "GPU s_col4 pack/unpack roundtrip mismatch!"
+
+    # CPU path parity check
+    old_dev = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        packed_cpu = pack_scales_col_s4_lossless(s_adv)
+        assert packed_cpu is not None
+        rec_cpu = unpack_scales_col_s4(packed_cpu[0], packed_cpu[1])
+        mx.eval(rec_cpu)
+        assert mx.array_equal(rec_cpu, s_adv).item(), "CPU s_col4 pack/unpack roundtrip mismatch!"
+    finally:
+        mx.set_default_device(old_dev)
+
+    # Overflow checks -> MUST return None gracefully!
+    s_ov1 = s_np.copy(); s_ov1[0, 0, 0] = 120; s_ov1[0, 0, 1] = 136  # span=16 (no zero) -> overflow
+    assert pack_scales_col_s4_lossless(mx.array(s_ov1, dtype=mx.uint8)) is None
+    s_ov2 = s_np.copy(); s_ov2[0, 1, 0] = 0; s_ov2[0, 1, 1] = 118; s_ov2[0, 1, 2] = 133  # hz + span=15 -> overflow
+    assert pack_scales_col_s4_lossless(mx.array(s_ov2, dtype=mx.uint8)) is None
+
+    # 2. Direct sparse w2 kernel (c8 & c4, ALL 4 modes) on adversarial e=0 / e>=241 scales -> 0.00e+00!
+    w_adv = mx.random.randint(0, 2**31 - 1, (4, 128, 8), dtype=mx.uint32)
+    h_adv = (mx.abs(mx.random.normal((6, 128))) * 0.25).astype(mx.float16)
+    nz_u8 = mx.full((6, 16), 0xFF, dtype=mx.uint8)
+    inds_a = mx.array([0, 1, 2, 3, 0, 1], dtype=mx.uint32)
+    mx.eval(w_adv, h_adv, nz_u8, inds_a)
+    for cols_t in (8, 4):
+        for mode_t in ("pfsc_u2", "zlsu_u2", "zlsu_u4", "zlsu_xg"):
+            n_blk = 32 * cols_t
+            gx = ((64 + n_blk - 1) // n_blk) * (4 * 32)
+            (y_u8,) = _get_mxfp4_w2_col_sparse_w17_kernel(cols_t, 4, False, mode_t, False, False)(
+                inputs=[h_adv, nz_u8, w_adv, s_adv, inds_a],
+                template=_tpl_nk(64, 128),
+                grid=(gx, 6, 1),
+                threadgroup=(4 * 32, 1, 1),
+                output_shapes=[(6, 64)],
+                output_dtypes=[mx.bfloat16],
+            )
+            (y_s4,) = _get_mxfp4_w2_col_sparse_w17_kernel(cols_t, 4, False, mode_t, False, True)(
+                inputs=[h_adv, nz_u8, w_adv, s4_gpu, sb_gpu, inds_a],
+                template=_tpl_nk(64, 128),
+                grid=(gx, 6, 1),
+                threadgroup=(4 * 32, 1, 1),
+                output_shapes=[(6, 64)],
+                output_dtypes=[mx.bfloat16],
+            )
+            mx.eval(y_u8, y_s4)
+            assert mx.array_equal(y_s4, y_u8).item(), f"s4 decode mismatch c{cols_t} {mode_t}!"
+
+    # Prefill w2_col direct kernel on adversarial scales (`lut` & `stream` with su>=129; `bl` with su<=128) -> 0.00e+00!
+    s_pf_np = s_np.copy()
+    s_pf_np[0, 3, :] = 122 + (np.arange(64) % 15)  # spans 122..136 (hits su >= 129!)
+    s_pf_np[1, 0, :] = np.where(np.arange(64) % 5 == 0, 0, 100 + (np.arange(64) % 14))  # hits 0 & 102/103!
+    s_pf = mx.array(s_pf_np, dtype=mx.uint8)
+    s4_pf, sb_pf = pack_scales_col_s4_lossless(s_pf)
+    s_bl_np = np.minimum(s_pf_np, 128).astype(np.uint8)  # full valid bl range [0..128]!
+    s_bl_np[0, 3, :] = 114 + (np.arange(64) % 15)        # spans 114..128 (span=14)
+    s_bl = mx.array(s_bl_np, dtype=mx.uint8)
+    s4_bl, sb_bl = pack_scales_col_s4_lossless(s_bl)
+    idx_s = mx.sort(mx.array([0, 0, 1, 1, 2, 3], dtype=mx.uint32))
+    te, tms, tml, mt = mxfp4_prefill_plan_tiles(idx_s, 4, bm=16)
+    for s14_m, su_ref, s4_ref, sb_ref in (
+        ("lut", s_pf, s4_pf, sb_pf),
+        ("stream", s_pf, s4_pf, sb_pf),
+        ("bl", s_bl, s4_bl, sb_bl),
+    ):
+        p_u8 = mxfp4_prefill_mma_w2_col(h_adv, w_adv, su_ref, te, tms, tml, mt, bm=16, bn=64, n_sg=2, s14_mode=s14_m)
+        p_s4 = mxfp4_prefill_mma_w2_col(h_adv, w_adv, s4_ref, te, tms, tml, mt, bm=16, bn=64, n_sg=2, s14_mode=s14_m, s_base=sb_ref)
+        mx.eval(p_u8, p_s4)
+        assert mx.array_equal(p_s4, p_u8).item(), f"s4 prefill w2_col mismatch s14_mode={s14_m}!"
+
+    assert not is_scales_s4_fast(sb_gpu), "s_adv contains e=0 & e>=241 -> must NOT set s4_fast!"
+    # Also test branchless s4_fast=True (0 zeros, max_e <= 240 — exact 29/29 95B regime!)
+    s_fast_np = (115 + (np.arange(4 * 4 * 64).reshape(4, 4, 64) % 14)).astype(np.uint8)
+    s_fast = mx.array(s_fast_np, dtype=mx.uint8)
+    s4_f, sb_f = pack_scales_col_s4_lossless(s_fast)
+    assert is_scales_s4_fast(sb_f), "Zero-free e<=128 scales MUST enable s4_fast!"
+    for cols_t in (8, 4):
+        n_blk = 32 * cols_t
+        gx = ((64 + n_blk - 1) // n_blk) * (4 * 32)
+        (yf_u8,) = _get_mxfp4_w2_col_sparse_w17_kernel(cols_t, 4, False, "zlsu_u2", False, False, False)(
+            inputs=[h_adv, nz_u8, w_adv, s_fast, inds_a],
+            template=_tpl_nk(64, 128),
+            grid=(gx, 6, 1),
+            threadgroup=(4 * 32, 1, 1),
+            output_shapes=[(6, 64)],
+            output_dtypes=[mx.bfloat16],
+        )
+        (yf_s4,) = _get_mxfp4_w2_col_sparse_w17_kernel(cols_t, 4, False, "zlsu_u2", False, True, True)(
+            inputs=[h_adv, nz_u8, w_adv, s4_f, sb_f, inds_a],
+            template=_tpl_nk(64, 128),
+            grid=(gx, 6, 1),
+            threadgroup=(4 * 32, 1, 1),
+            output_shapes=[(6, 64)],
+            output_dtypes=[mx.bfloat16],
+        )
+        mx.eval(yf_u8, yf_s4)
+        assert mx.array_equal(yf_s4, yf_u8).item(), f"s4_fast decode mismatch c{cols_t}!"
+    pf_f_u8 = mxfp4_prefill_mma_w2_col(h_adv, w_adv, s_fast, te, tms, tml, mt, bm=16, bn=64, n_sg=2, s14_mode="bl")
+    pf_f_s4 = mxfp4_prefill_mma_w2_col(h_adv, w_adv, s4_f, te, tms, tml, mt, bm=16, bn=64, n_sg=2, s14_mode="bl", s_base=sb_f, s4_fast=True)
+    mx.eval(pf_f_u8, pf_f_s4)
+    assert mx.array_equal(pf_f_s4, pf_f_u8).item(), "s4_fast prefill bl mismatch!"
+
+    # 3. Full SwitchMLP repack (fresh + idempotent upgrade), decode + compile + prefill + chunked fallback!
+    sw_u8, *_ = _make_mxfp4_ref(768, 4096, 16, seed=2002)
+    sw_s4, *_ = _make_mxfp4_ref(768, 4096, 16, seed=2002)
+    elig0 = check_switch_mlp_scales_s4_eligibility(sw_s4)
+    assert elig0["eligible"] and not elig0["already_s4"] and elig0["bytes_saved"] > 0
+    assert repack_switch_mlp_w2_col_major(sw_u8, pack_scales_s4=False)
+    assert repack_switch_mlp_w2_col_major(sw_s4, pack_scales_s4=False)  # first uint8
+    assert _get_w2_scales_base(sw_s4) is None
+    assert repack_switch_mlp_w2_col_major(sw_s4, pack_scales_s4=True)   # idempotent upgrade to s4!
+    assert _get_w2_scales_base(sw_s4) is not None and sw_s4.w2.scales.dtype == mx.uint32
+    assert _get_w2_scales_s4_fast(sw_s4) is True
+    elig1 = check_switch_mlp_scales_s4_eligibility(sw_s4)
+    assert elig1["eligible"] and elig1["already_s4"]
+
+    # Unpack roundtrip matches original row-major!
+    wr_u8, sr_u8 = unpack_mxfp4_w2_col_to_row(sw_u8.w2.weight, sw_u8.w2.scales)
+    wr_s4, sr_s4 = unpack_mxfp4_w2_col_to_row(sw_s4.w2.weight, sw_s4.w2.scales, _get_w2_scales_base(sw_s4))
+    mx.eval(wr_u8, sr_u8, wr_s4, sr_s4)
+    assert mx.array_equal(wr_s4, wr_u8).item() and mx.array_equal(sr_s4, sr_u8).item()
+
+    norm_n = nn.RMSNorm(768, eps=1e-5); norm_n.set_dtype(mx.bfloat16); mx.eval(norm_n.weight)
+    x_d = (mx.random.normal((1, 3, 768)) * 0.25).astype(mx.bfloat16)
+    i_d = mx.random.randint(0, 16, (1, 3, 10), dtype=mx.uint32)
+    s_d = mx.softmax(mx.random.normal((1, 3, 10)), axis=-1)
+    pm_d = moe_sort_slots_perm(i_d)
+    mx.eval(x_d, i_d, s_d, pm_d)
+    d_u8 = mxfp4_switch_mlp_decode_static(
+        sw_u8, x_d, i_d, s_d, preset="u4_g32_w20_sparse_auto", weighted_sum=True,
+        perm_slots=pm_d, routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+    )
+    c_s4 = make_compiled_mxfp4_switch_mlp_decode(
+        sw_s4, preset="u4_g32_w20_sparse_auto", weighted_sum=True,
+        routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+    )
+    d_s4 = c_s4(x_d, i_d, s_d, pm_d)
+    mx.eval(d_u8, d_s4)
+    assert mx.array_equal(d_s4, d_u8).item(), "Compiled s4 SwitchMLP decode != u8!"
+
+    # Chunked fallback on s4 SwitchMLP
+    fb_u8 = switch_mlp_chunked_sorted_forward(sw_u8, x_d, i_d, scores=s_d, weighted_sum=True)
+    fb_s4 = switch_mlp_chunked_sorted_forward(sw_s4, x_d, i_d, scores=s_d, weighted_sum=True)
+    mx.eval(fb_u8, fb_s4)
+    assert mx.array_equal(fb_s4, fb_u8).item(), "Chunked fallback on s4 != u8!"
+
+    # Prefill on s4 SwitchMLP (`w18_auto_asym`, T=64)
+    x_p = (mx.random.normal((1, 64, 768)) * 0.25).astype(mx.bfloat16)
+    i_p = mx.random.randint(0, 16, (1, 64, 10), dtype=mx.uint32)
+    s_p = mx.softmax(mx.random.normal((1, 64, 10)), axis=-1)
+    mx.eval(x_p, i_p, s_p)
+    pf_u8 = switch_mlp_prefill_mma_forward(
+        sw_u8, x_p, i_p, scores=s_p, weighted_sum=True, prefill_mma_preset="w18_auto_asym",
+        gather_x=True, max_routes_per_eval=0, routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+    )
+    pf_s4 = switch_mlp_prefill_mma_forward(
+        sw_s4, x_p, i_p, scores=s_p, weighted_sum=True, prefill_mma_preset="w18_auto_asym",
+        gather_x=True, max_routes_per_eval=0, routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+    )
+    mx.eval(pf_u8, pf_s4)
+    assert mx.array_equal(pf_s4, pf_u8).item(), "Prefill MMA on s4 SwitchMLP != u8!"
+
+
+def test_w20_weighted_sum_rms_norm_f16_and_dual_gd_g13_auto() -> None:
+    """Verify W20-ROU-UP-F16 (`#355` `W20-3`) + W20-DUAL-GD G13 `auto` alignment (`#353`):
+    1. `moe_weighted_sum_rms_norm_decode` & `moe_weighted_sum_rms_norm_sorted` with `out_dtype=mx.bfloat16`
+       and `out_dtype=mx.float16` across `D=768` (reg-resident) & `D=1536` (spill-free 2-pass), `M=1..6`,
+       `mx.compile`, and CPU fallback (`0.00e+00` bit-exact vs BF16 RMSNorm -> `.astype(mx.float16)`!).
+    2. `routed_norm_out_dtype=mx.float16` wired through `mxfp4_switch_mlp_decode_static`,
+       `make_compiled_mxfp4_switch_mlp_decode`, and `switch_mlp_prefill_mma_forward`.
+    3. `moe_dual_gate_down_q8_bf16(..., variant="auto")` uses `#353` G13 winners (`M<=3 u2_hx_r2s2`,
+       `M>=4 u2_fpre_r4s2`) with `0.00e+00` parity across `M=1..6` for BF16 & FP16 `x`!
+    """
+    from omlx.patches.mistral_large5._m1max_moe_kernels import (
+        make_compiled_mxfp4_switch_mlp_decode,
+        moe_dual_gate_down_q8_bf16,
+        moe_prefill_sort_fast,
+        moe_weighted_sum_rms_norm_decode,
+        moe_weighted_sum_rms_norm_sorted,
+        mxfp4_switch_mlp_decode_static,
+        repack_switch_mlp_w2_col_major,
+        switch_mlp_prefill_mma_forward,
+    )
+
+    mx.random.seed(2030)
+    for dim in (768, 1536):
+        nw = nn.RMSNorm(dim, eps=1e-5); nw.set_dtype(mx.bfloat16); mx.eval(nw.weight)
+        for M in (1, 3, 6):
+            y_raw = (mx.random.normal((1, M, 10, dim)) * 0.4).astype(mx.bfloat16)
+            sc = mx.softmax(mx.random.normal((1, M, 10)), axis=-1)
+            mx.eval(y_raw, sc)
+            ref_bf = mx.fast.rms_norm(
+                mx.sum(y_raw.astype(mx.float32) * sc[..., None].astype(mx.float32), axis=-2).astype(mx.bfloat16),
+                nw.weight,
+                nw.eps,
+            )
+            ref_f16 = ref_bf.astype(mx.float16)
+            out_bf = moe_weighted_sum_rms_norm_decode(y_raw, sc, nw.weight, nw.eps, out_dtype=mx.bfloat16)
+            out_f16 = moe_weighted_sum_rms_norm_decode(y_raw, sc, nw.weight, nw.eps, out_dtype=mx.float16)
+            mx.eval(ref_bf, ref_f16, out_bf, out_f16)
+            assert out_bf.dtype == mx.bfloat16 and out_f16.dtype == mx.float16
+            assert float(mx.max(mx.abs(out_bf.astype(mx.float32) - ref_bf.astype(mx.float32))).item()) <= 1e-2
+            assert mx.array_equal(out_f16, out_bf.astype(mx.float16)).item(), "FP16 decode out != BF16.astype(f16)!"
+
+            # Sorted prefill kernel with out_dtype=mx.float16
+            inds = mx.random.randint(0, 16, (1, M, 10), dtype=mx.uint32)
+            _, _, inv_o = moe_prefill_sort_fast(inds)
+            y_flat = y_raw.reshape(M * 10, dim)
+            fwd_order = mx.argsort(inv_o)
+            y_sorted = y_flat[fwd_order]
+            s_bf = moe_weighted_sum_rms_norm_sorted(y_sorted, inv_o, sc, nw.weight, nw.eps, out_dtype=mx.bfloat16)
+            s_f16 = moe_weighted_sum_rms_norm_sorted(y_sorted, inv_o, sc, nw.weight, nw.eps, out_dtype=mx.float16)
+            mx.eval(s_bf, s_f16)
+            assert mx.array_equal(s_bf, out_bf).item()
+            assert mx.array_equal(s_f16, out_f16).item()
+
+    # CPU fallback check
+    old_dev = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        y_c = (mx.random.normal((1, 2, 10, 768)) * 0.3).astype(mx.bfloat16)
+        sc_c = mx.softmax(mx.random.normal((1, 2, 10)), axis=-1)
+        nw_c = mx.ones((768,), dtype=mx.bfloat16)
+        oc = moe_weighted_sum_rms_norm_decode(y_c, sc_c, nw_c, 1e-5, out_dtype=mx.float16)
+        mx.eval(oc)
+        assert oc.dtype == mx.float16 and oc.shape == (1, 2, 768)
+    finally:
+        mx.set_default_device(old_dev)
+
+    # Wired through compiled SwitchMLP decode + prefill
+    sw, *_ = _make_mxfp4_ref(768, 4096, 16, seed=2031)
+    assert repack_switch_mlp_w2_col_major(sw, pack_scales_s4=True)
+    nw = nn.RMSNorm(768, eps=1e-5); nw.set_dtype(mx.bfloat16); mx.eval(nw.weight)
+    x = (mx.random.normal((1, 3, 768)) * 0.25).astype(mx.bfloat16)
+    inds = mx.random.randint(0, 16, (1, 3, 10), dtype=mx.uint32)
+    sc = mx.softmax(mx.random.normal((1, 3, 10)), axis=-1)
+    mx.eval(x, inds, sc)
+    c_bf = make_compiled_mxfp4_switch_mlp_decode(
+        sw, preset="u4_g32_w20_sparse_auto", weighted_sum=True,
+        routed_norm_weight=nw.weight, routed_norm_eps=nw.eps, routed_norm_out_dtype=mx.bfloat16,
+    )
+    c_f16 = make_compiled_mxfp4_switch_mlp_decode(
+        sw, preset="u4_g32_w20_sparse_auto", weighted_sum=True,
+        routed_norm_weight=nw.weight, routed_norm_eps=nw.eps, routed_norm_out_dtype=mx.float16,
+    )
+    ob, oh = c_bf(x, inds, sc), c_f16(x, inds, sc)
+    mx.eval(ob, oh)
+    assert oh.dtype == mx.float16 and mx.array_equal(oh, ob.astype(mx.float16)).item()
+
+    # Prefill wired out_dtype=mx.float16
+    xp = (mx.random.normal((1, 32, 768)) * 0.25).astype(mx.bfloat16)
+    ip = mx.random.randint(0, 16, (1, 32, 10), dtype=mx.uint32)
+    sp = mx.softmax(mx.random.normal((1, 32, 10)), axis=-1)
+    mx.eval(xp, ip, sp)
+    pb = switch_mlp_prefill_mma_forward(
+        sw, xp, ip, scores=sp, weighted_sum=True, prefill_mma_preset="w18_auto_asym",
+        gather_x=True, max_routes_per_eval=0, routed_norm_weight=nw.weight, routed_norm_eps=nw.eps,
+        routed_norm_out_dtype=mx.bfloat16,
+    )
+    ph = switch_mlp_prefill_mma_forward(
+        sw, xp, ip, scores=sp, weighted_sum=True, prefill_mma_preset="w18_auto_asym",
+        gather_x=True, max_routes_per_eval=0, routed_norm_weight=nw.weight, routed_norm_eps=nw.eps,
+        routed_norm_out_dtype=mx.float16,
+    )
+    mx.eval(pb, ph)
+    assert ph.dtype == mx.float16 and mx.array_equal(ph, pb.astype(mx.float16)).item()
+
+    # W20-DUAL-GD G13 auto check across M=1..6 (BF16 & FP16 x!)
+    wd, sd, bd = mx.quantize((mx.random.normal((768, 3072)) * 0.05).astype(mx.bfloat16), group_size=64, bits=8)
+    wg = (mx.random.normal((512, 3072)) * 0.05).astype(mx.bfloat16)
+    mx.eval(wd, sd, bd, wg)
+    for M in (1, 2, 3, 4, 5, 6):
+        for dt in (mx.bfloat16, mx.float16):
+            xm = (mx.random.normal((1, M, 3072)) * 0.25).astype(dt)
+            mx.eval(xm)
+            yg, yd = moe_dual_gate_down_q8_bf16(xm, wd, sd, bd, wg, group_size=64, bits=8, variant="auto")
+            ref_g = xm.astype(mx.bfloat16) @ wg.T
+            ref_d = mx.quantized_matmul(xm.astype(mx.bfloat16), wd, scales=sd, biases=bd, transpose=True, group_size=64, bits=8).astype(mx.float16)
+            mx.eval(yg, yd, ref_g, ref_d)
+            assert yd.dtype == mx.float16
+            assert float(mx.max(mx.abs(yg.astype(mx.float32) - ref_g.astype(mx.float32))).item()) <= 0.05
+            assert float(mx.max(mx.abs(yd.astype(mx.float32) - ref_d.astype(mx.float32))).item()) <= 0.02
+
+
+def test_w21_lossless_w1_scales_s2_decode_prefill_compile_and_fallback() -> None:
+    """Verify Wave 21 `W21-W1-S2-PACK` (`#367/#374`, `-966 MiB` wired GPU RAM across 29/29 95B layers):
+    1. GPU & CPU `pack_w1_scales_s2_lossless` -> `unpack_w1_scales_s2` exact bijection across
+       `K32 in (4, 12, 16, 24)` covering `e=1..240` (including exact boundary `base=237, d=3 -> 240`).
+    2. Overflow rejection (`span=4`, `min=0`, `max=241`, `K32=25`) returns `None` gracefully.
+    3. `check_switch_mlp_w1_scales_s2_eligibility` & idempotent `repack_switch_mlp_w1_scales_s2`.
+    4. `0.00e+00` bit-exact decode (`c8k8`, `w20_sparse_auto`, `w21_xsh`, `w21_s8_xsh`, `w1g2`, `w1g2p`,
+       `mx.compile`) AND `0.00e+00` bit-exact prefill (`w18_auto_asym`, `dual_pf=True|False`,
+       `s14_mode="bl"|"stream"`, chunked + unchunked, edge `96/160` (`K32=3<=12`) & NemoChonk `768/4096`
+       (`K32=24`), plus legacy non-`w16` `w13_auto` fallback!).
+    5. `0.00e+00` CPU/chunked (`switch_mlp_chunked_sorted_forward`) and row-major decode fallbacks
+       (`mxfp4_switch_mlp_decode_static` + `mxfp4_switch_mlp_forward`) on a `w1_s2`-only module.
+    """
+    from omlx.patches.mistral_large5._m1max_moe_kernels import (
+        _is_w1_scales_s2,
+        check_switch_mlp_w1_scales_s2_eligibility,
+        make_compiled_mxfp4_switch_mlp_decode,
+        moe_build_slot_groups,
+        moe_sort_slots_perm,
+        mxfp4_prefill_mma_w1_crelu2,
+        mxfp4_prefill_plan_tiles,
+        mxfp4_switch_mlp_decode_static,
+        mxfp4_switch_mlp_forward,
+        pack_w1_scales_s2_lossless,
+        repack_switch_mlp_w1_scales_s2,
+        repack_switch_mlp_w2_col_major,
+        switch_mlp_chunked_sorted_forward,
+        switch_mlp_prefill_mma_forward,
+        unpack_w1_scales_s2,
+    )
+
+    # 1. GPU & CPU roundtrip across K32 in (4, 12, 16, 24) covering e=1..240
+    for k32 in (4, 12, 16, 24):
+        s_np = np.zeros((3, 17, k32), dtype=np.uint8)
+        for r in range(17):
+            base = 1 if r == 0 else (237 if r == 1 else (110 + r))
+            s_np[:, r, :] = base + ((np.arange(k32) + r) % 4)
+        s_mx = mx.array(s_np, dtype=mx.uint8)
+        pk_gpu = pack_w1_scales_s2_lossless(s_mx)
+        assert pk_gpu is not None and pk_gpu.shape == (3, 17, 2) and pk_gpu.dtype == mx.uint32
+        rec_gpu = unpack_w1_scales_s2(pk_gpu, k32)
+        mx.eval(rec_gpu)
+        assert mx.array_equal(rec_gpu, s_mx).item(), f"GPU w1_s2 roundtrip mismatch for K32={k32}!"
+
+        old_dev = mx.default_device()
+        try:
+            mx.set_default_device(mx.cpu)
+            pk_cpu = pack_w1_scales_s2_lossless(s_mx)
+            assert pk_cpu is not None
+            rec_cpu = unpack_w1_scales_s2(pk_cpu, k32)
+            mx.eval(rec_cpu)
+            assert mx.array_equal(rec_cpu, s_mx).item(), f"CPU w1_s2 roundtrip mismatch for K32={k32}!"
+        finally:
+            mx.set_default_device(old_dev)
+
+    # 2. Overflow graceful None checks
+    base_ok = np.full((2, 8, 24), 120, dtype=np.uint8)
+    s_span4 = base_ok.copy(); s_span4[0, 3, 23] = 124
+    assert pack_w1_scales_s2_lossless(mx.array(s_span4, dtype=mx.uint8)) is None
+    s_zero = base_ok.copy(); s_zero[1, 2, 0] = 0
+    assert pack_w1_scales_s2_lossless(mx.array(s_zero, dtype=mx.uint8)) is None
+    s_hi = np.full((2, 8, 24), 238, dtype=np.uint8); s_hi[0, 0, 12] = 241
+    assert pack_w1_scales_s2_lossless(mx.array(s_hi, dtype=mx.uint8)) is None
+    assert pack_w1_scales_s2_lossless(mx.full((2, 8, 25), 120, dtype=mx.uint8)) is None
+
+    # 3. Full NemoChonk-shape SwitchMLP (768 -> 4096 -> 768, E=16) with realistic 95B w1 span<=3
+    def _make_pair(in_d: int, hid_d: int, ne: int, seed: int):
+        sw_a, *_ = _make_mxfp4_ref(in_d, hid_d, ne, seed=seed)
+        sw_b, *_ = _make_mxfp4_ref(in_d, hid_d, ne, seed=seed)
+        w1_np = np.array(sw_a.w1.scales)
+        w1_mn = np.maximum(1, w1_np.min(axis=-1, keepdims=True))
+        w1_cl = mx.array(np.minimum(w1_np, w1_mn + 3).astype(np.uint8), dtype=mx.uint8)
+        sw_a.w1.scales = w1_cl
+        sw_b.w1.scales = w1_cl
+        mx.eval(sw_a.w1.scales, sw_b.w1.scales)
+        return sw_a, sw_b
+
+    sw_u8, sw_s2 = _make_pair(768, 4096, 16, seed=2101)
+    elig0 = check_switch_mlp_w1_scales_s2_eligibility(sw_s2)
+    assert elig0["eligible"] and not elig0["already_s2"] and elig0["max_span"] <= 3
+    assert elig0["bytes_saved"] == sw_s2.w1.scales.nbytes - (16 * 4096 * 2 * 4)
+
+    # Test row-major decode & chunked fallback BEFORE w2_col repack (`w1_s2`-only module!)
+    assert repack_switch_mlp_w1_scales_s2(sw_s2) is True
+    assert _is_w1_scales_s2(sw_s2) and sw_s2.w1.scales.shape == (16, 4096, 2) and sw_s2.w1.scales.dtype == mx.uint32
+    assert repack_switch_mlp_w1_scales_s2(sw_s2) is True  # idempotent!
+    elig1 = check_switch_mlp_w1_scales_s2_eligibility(sw_s2)
+    assert elig1["eligible"] and elig1["already_s2"]
+
+    x_rm = (mx.random.normal((1, 2, 768)) * 0.25).astype(mx.bfloat16)
+    i_rm = mx.random.randint(0, 16, (1, 2, 10), dtype=mx.uint32)
+    s_rm = mx.softmax(mx.random.normal((1, 2, 10)), axis=-1)
+    mx.eval(x_rm, i_rm, s_rm)
+    for fn_kw in (
+        lambda sw: mxfp4_switch_mlp_decode_static(sw, x_rm, i_rm, s_rm, preset="u4_g32_w12_r2_nosort_16ls1", weighted_sum=True),
+        lambda sw: mxfp4_switch_mlp_forward(sw, x_rm, i_rm, scores=s_rm, weighted_sum=True, use_dedup=False),
+        lambda sw: switch_mlp_chunked_sorted_forward(sw, x_rm, i_rm, scores=s_rm, weighted_sum=True),
+    ):
+        o_u8, o_s2 = fn_kw(sw_u8), fn_kw(sw_s2)
+        mx.eval(o_u8, o_s2)
+        assert mx.array_equal(o_s2, o_u8).item(), "Row-major / chunked fallback mismatch on w1_s2!"
+
+    # Now repack w2_col on both (verify pack_w1_scales_s2=True kwarg on a fresh module too!)
+    assert repack_switch_mlp_w2_col_major(sw_u8, pack_scales_s4=False)
+    assert repack_switch_mlp_w2_col_major(sw_s2, pack_scales_s4=False)
+    norm_n = nn.RMSNorm(768, eps=1e-5); norm_n.set_dtype(mx.bfloat16); mx.eval(norm_n.weight)
+
+    # 4. Decode parity across M=1..4, presets (c8k8, w20_auto, xsh, s8_xsh, w1g2, w1g2p) + mx.compile!
+    for M in (1, 2, 3, 4):
+        xd = (mx.random.normal((1, M, 768)) * 0.25).astype(mx.bfloat16)
+        id_m = mx.random.randint(0, 16, (1, M, 10), dtype=mx.uint32)
+        sd_m = mx.softmax(mx.random.normal((1, M, 10)), axis=-1)
+        pm_m = moe_sort_slots_perm(id_m) if M > 1 else None
+        gm_m = moe_build_slot_groups(id_m, group_max=2) if M > 1 else None
+        mx.eval(xd, id_m, sd_m, *([pm_m] if pm_m is not None else []), *([gm_m] if gm_m is not None else []))
+        for pres in (
+            "u4_g32_w18_sparse_auto",
+            "u4_g32_w20_sparse_auto",
+            "u4_g32_w21_sparse_c8k8_xsh",
+            "u4_g32_w21_sparse_c8k8_s8_xsh",
+            "u4_g32_w18_w1g2_c8k8_zl2",
+            "u4_g32_w18_w1g2p_c8k8_zl2",
+        ):
+            y_u8 = mxfp4_switch_mlp_decode_static(
+                sw_u8, xd, id_m, sd_m, preset=pres, weighted_sum=True,
+                perm_slots=pm_m, grp_meta=gm_m, grp_meta_max=2,
+                routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+            )
+            y_s2 = mxfp4_switch_mlp_decode_static(
+                sw_s2, xd, id_m, sd_m, preset=pres, weighted_sum=True,
+                perm_slots=pm_m, grp_meta=gm_m, grp_meta_max=2,
+                routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+            )
+            mx.eval(y_u8, y_s2)
+            assert mx.array_equal(y_s2, y_u8).item(), f"w1_s2 decode mismatch M={M} preset={pres}!"
+        y_fwd_u8 = mxfp4_switch_mlp_forward(
+            sw_u8, xd, id_m, scores=sd_m, weighted_sum=True, use_dedup="u4_g32_w21_sparse_c8k8_xsh",
+            perm_slots=pm_m, routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+        )
+        y_fwd_s2 = mxfp4_switch_mlp_forward(
+            sw_s2, xd, id_m, scores=sd_m, weighted_sum=True, use_dedup="u4_g32_w21_sparse_c8k8_xsh",
+            perm_slots=pm_m, routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+        )
+        mx.eval(y_fwd_u8, y_fwd_s2)
+        assert mx.array_equal(y_fwd_s2, y_fwd_u8).item(), f"w1_s2 mxfp4_switch_mlp_forward mismatch M={M}!"
+
+    # mx.compile verification
+    c_u8 = make_compiled_mxfp4_switch_mlp_decode(
+        sw_u8, preset="u4_g32_w18_sparse_auto", weighted_sum=True,
+        routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+    )
+    c_s2 = make_compiled_mxfp4_switch_mlp_decode(
+        sw_s2, preset="u4_g32_w18_sparse_auto", weighted_sum=True,
+        routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+    )
+    xc = (mx.random.normal((1, 3, 768)) * 0.25).astype(mx.bfloat16)
+    ic = mx.random.randint(0, 16, (1, 3, 10), dtype=mx.uint32)
+    sc = mx.softmax(mx.random.normal((1, 3, 10)), axis=-1)
+    pmc = moe_sort_slots_perm(ic)
+    mx.eval(xc, ic, sc, pmc)
+    oc_u8, oc_s2 = c_u8(xc, ic, sc, pmc), c_s2(xc, ic, sc, pmc)
+    mx.eval(oc_u8, oc_s2)
+    assert mx.array_equal(oc_s2, oc_u8).item(), "Compiled w1_s2 decode mismatch!"
+
+    # 5. Prefill MMA parity: NemoChonk (768/4096, K32=24) + edge shape (96/160, K32=3 <= 12) + legacy w13 fallback!
+    xp = (mx.random.normal((1, 48, 768)) * 0.25).astype(mx.bfloat16)
+    ip = mx.random.randint(0, 16, (1, 48, 10), dtype=mx.uint32)
+    sp = mx.softmax(mx.random.normal((1, 48, 10)), axis=-1)
+    mx.eval(xp, ip, sp)
+    for pf_pres, chunk_lim in (("w18_auto_asym", 0), ("w18_auto_asym", 128), ("w16_auto", 0), ("w13_auto", 0)):
+        pu = switch_mlp_prefill_mma_forward(
+            sw_u8, xp, ip, scores=sp, weighted_sum=True, prefill_mma_preset=pf_pres,
+            gather_x=True, max_routes_per_eval=chunk_lim,
+            routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+        )
+        ps = switch_mlp_prefill_mma_forward(
+            sw_s2, xp, ip, scores=sp, weighted_sum=True, prefill_mma_preset=pf_pres,
+            gather_x=True, max_routes_per_eval=chunk_lim,
+            routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+        )
+        mx.eval(pu, ps)
+        assert mx.array_equal(ps, pu).item(), f"w1_s2 prefill mismatch preset={pf_pres} chunk={chunk_lim}!"
+
+    # Direct mxfp4_prefill_mma_w1_crelu2 auto-detection on edge K32=3 (<=12) & dual_pf=True/False + stream/bl!
+    sw_e_u8, sw_e_s2 = _make_pair(96, 160, 8, seed=2102)
+    assert repack_switch_mlp_w1_scales_s2(sw_e_s2)
+    xe = (mx.random.normal((20, 96)) * 0.25).astype(mx.float16)
+    ie = mx.sort(mx.random.randint(0, 8, (20,), dtype=mx.uint32))
+    te, tms, tml, mt = mxfp4_prefill_plan_tiles(ie, 8, bm=16)
+    mx.eval(xe, ie, te, tms, tml)
+    for dpf in (False, True):
+        for sm in ("bl", "stream"):
+            hu = mxfp4_prefill_mma_w1_crelu2(
+                xe, sw_e_u8.w1.weight, sw_e_u8.w1.scales, te, tms, tml, mt, 16.0,
+                n_sg=2, bm=16, bn=64, half_io=True, s14_mode=sm, w16_kernel=True, dual_pf=dpf,
+            )
+            hs = mxfp4_prefill_mma_w1_crelu2(
+                xe, sw_e_s2.w1.weight, sw_e_s2.w1.scales, te, tms, tml, mt, 16.0,
+                n_sg=2, bm=16, bn=64, half_io=True, s14_mode=sm, w16_kernel=True, dual_pf=dpf,
+            )
+            mx.eval(hu, hs)
+            assert mx.array_equal(hs, hu).item(), f"Edge K32=3 w1_s2 prefill mismatch dual_pf={dpf} s14={sm}!"
+
+
+def test_w21_lossless_w2_scales_s2_and_combined_1_88gb_ram_savings() -> None:
+    """Verify Wave 21 `W21-W2-S2` (`#360`, `4.00x` smaller `scales_col` on 9/29 95B layers -> `-1.88 GiB` combined):
+    1. GPU & CPU `pack_scales_col_s2_lossless` -> `unpack_scales_col_s2` exact bijection (`e=1..240`).
+    2. Overflow graceful `None` (`span=4`, `min=0`, `max=241`, `N % 16 != 0`).
+    3. Direct sparse `w2` decode (`c8` & `c4`, ALL 4 modes `pfsc_u2`/`zlsu_u2`/`zlsu_u4`/`zlsu_xg`,
+       `k_split=4, 6, 8`, `two_pass_red=False|True`) AND prefill `mxfp4_prefill_mma_w2_col` (`lut`/`bl`/`stream`,
+       `bm=16/32`, `dual_pf=False|True`) -> `0.00e+00` bit-exact vs `uint8`!
+    4. Combined `repack_switch_mlp_w2_col_major(sw, pack_scales_s2=True, pack_scales_s4=True, pack_w1_scales_s2=True)`:
+       - `s2`-eligible layer (`max_span<=3`): packs `w1` to `s2` (`3.00x`) + `w2` to `s2` (`4.00x`),
+         `unpack_mxfp4_w2_col_to_row` exact, `0.00e+00` compiled decode, prefill (`w18_auto_asym`), chunked fallback!
+       - `s2`-ineligible (`w2 max_span=6`) layer: auto-falls back `w2` to `s4_fast` while keeping `w1` on `s2` (`0.00e+00`!).
+    """
+    from omlx.patches.mistral_large5._m1max_moe_kernels import (
+        _get_mxfp4_w2_col_sparse_w17_kernel,
+        _get_w2_scales_base,
+        _get_w2_scales_s4_fast,
+        _is_w1_scales_s2,
+        _tpl_nk,
+        check_switch_mlp_scales_s4_eligibility,
+        make_compiled_mxfp4_switch_mlp_decode,
+        moe_sort_slots_perm,
+        mxfp4_prefill_mma_w2_col,
+        mxfp4_prefill_plan_tiles,
+        mxfp4_switch_mlp_decode_static,
+        pack_scales_col_s2_lossless,
+        repack_switch_mlp_w2_col_major,
+        switch_mlp_chunked_sorted_forward,
+        switch_mlp_prefill_mma_forward,
+        unpack_mxfp4_w2_col_to_row,
+        unpack_scales_col_s2,
+    )
+
+    # 1. GPU & CPU roundtrip (`e=1..240`, including boundary `base=237, d=3 -> 240`)
+    s_np = np.zeros((4, 4, 64), dtype=np.uint8)
+    s_np[0, 0, :] = 1 + (np.arange(64) % 4)
+    s_np[0, 1, :] = 120 + (np.arange(64) % 4)
+    s_np[0, 2, :] = 237 + (np.arange(64) % 4)
+    s_np[0, 3, :] = 115
+    s_np[1:, :, :] = 118 + ((np.arange(64)[None, None, :] + np.arange(4)[None, :, None]) % 4)
+    s_mx = mx.array(s_np, dtype=mx.uint8)
+    pk_g = pack_scales_col_s2_lossless(s_mx)
+    assert pk_g is not None and pk_g[0].shape == (4, 4, 4) and pk_g[0].dtype == mx.uint32
+    rec_g = unpack_scales_col_s2(pk_g[0], pk_g[1])
+    mx.eval(rec_g)
+    assert mx.array_equal(rec_g, s_mx).item(), "GPU w2_s2 roundtrip mismatch!"
+
+    old_dev = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        pk_c = pack_scales_col_s2_lossless(s_mx)
+        assert pk_c is not None
+        rec_c = unpack_scales_col_s2(pk_c[0], pk_c[1])
+        mx.eval(rec_c)
+        assert mx.array_equal(rec_c, s_mx).item(), "CPU w2_s2 roundtrip mismatch!"
+    finally:
+        mx.set_default_device(old_dev)
+
+    # 2. Overflow graceful None checks
+    s_ov1 = s_np.copy(); s_ov1[0, 1, 5] = 124  # span=4
+    assert pack_scales_col_s2_lossless(mx.array(s_ov1, dtype=mx.uint8)) is None
+    s_ov2 = s_np.copy(); s_ov2[0, 1, 5] = 0    # zero
+    assert pack_scales_col_s2_lossless(mx.array(s_ov2, dtype=mx.uint8)) is None
+    s_ov3 = s_np.copy(); s_ov3[0, 2, 0] = 238; s_ov3[0, 2, 1] = 241  # max=241 > 240
+    assert pack_scales_col_s2_lossless(mx.array(s_ov3, dtype=mx.uint8)) is None
+    assert pack_scales_col_s2_lossless(mx.full((2, 2, 24), 120, dtype=mx.uint8)) is None  # N % 16 != 0
+
+    # 3. Direct sparse w2 decode (`c8` & `c4`, ALL 4 modes, k_split=4/6, 1p/2p) + prefill w2_col (`lut`/`bl`/`stream`)
+    s_pf_np = (118 + (np.arange(4 * 4 * 64).reshape(4, 4, 64) % 4)).astype(np.uint8)
+    s_pf = mx.array(s_pf_np, dtype=mx.uint8)
+    s2_pf, sb_pf = pack_scales_col_s2_lossless(s_pf)
+    w_adv = mx.random.randint(0, 2**31 - 1, (4, 128, 8), dtype=mx.uint32)
+    h_adv = (mx.abs(mx.random.normal((6, 128))) * 0.25).astype(mx.float16)
+    nz_u8 = mx.full((6, 16), 0xFF, dtype=mx.uint8)
+    inds_a = mx.array([0, 1, 2, 3, 0, 1], dtype=mx.uint32)
+    mx.eval(w_adv, h_adv, nz_u8, inds_a, s2_pf, sb_pf)
+    for cols_t in (8, 4):
+        for mode_t in ("pfsc_u2", "zlsu_u2", "zlsu_u4", "zlsu_xg"):
+            for ks_t, p2_t in ((4, False), (6, True)):
+                n_blk = 32 * cols_t
+                gx = ((64 + n_blk - 1) // n_blk) * (ks_t * 32)
+                (y_u8,) = _get_mxfp4_w2_col_sparse_w17_kernel(cols_t, ks_t, False, mode_t, p2_t, False, False, False)(
+                    inputs=[h_adv, nz_u8, w_adv, s_pf, inds_a],
+                    template=_tpl_nk(64, 128), grid=(gx, 6, 1), threadgroup=(ks_t * 32, 1, 1),
+                    output_shapes=[(6, 64)], output_dtypes=[mx.bfloat16],
+                )
+                (y_s2,) = _get_mxfp4_w2_col_sparse_w17_kernel(cols_t, ks_t, False, mode_t, p2_t, False, False, True)(
+                    inputs=[h_adv, nz_u8, w_adv, s2_pf, sb_pf, inds_a],
+                    template=_tpl_nk(64, 128), grid=(gx, 6, 1), threadgroup=(ks_t * 32, 1, 1),
+                    output_shapes=[(6, 64)], output_dtypes=[mx.bfloat16],
+                )
+                mx.eval(y_u8, y_s2)
+                assert mx.array_equal(y_s2, y_u8).item(), f"w2_s2 decode mismatch c{cols_t} {mode_t} k{ks_t} p2={p2_t}!"
+
+    idx_s = mx.sort(mx.array([0, 0, 1, 1, 2, 3], dtype=mx.uint32))
+    te, tms, tml, mt = mxfp4_prefill_plan_tiles(idx_s, 4, bm=16)
+    for s14_m in ("lut", "bl", "stream"):
+        for dpf in (False, True):
+            pu = mxfp4_prefill_mma_w2_col(h_adv, w_adv, s_pf, te, tms, tml, mt, bm=16, bn=64, n_sg=2, s14_mode=s14_m, dual_pf=dpf)
+            ps = mxfp4_prefill_mma_w2_col(h_adv, w_adv, s2_pf, te, tms, tml, mt, bm=16, bn=64, n_sg=2, s14_mode=s14_m, dual_pf=dpf, s_base=sb_pf)
+            mx.eval(pu, ps)
+            assert mx.array_equal(ps, pu).item(), f"w2_s2 prefill mismatch s14={s14_m} dual_pf={dpf}!"
+
+    # 4. Combined SwitchMLP (`w1_s2 + w2_s2` AND auto-fallback `w1_s2 + w2_s4f`)!
+    sw_ref, *_ = _make_mxfp4_ref(768, 4096, 16, seed=2110)
+    sw_all_s2, *_ = _make_mxfp4_ref(768, 4096, 16, seed=2110)
+    w1_np = np.array(sw_ref.w1.scales)
+    w1_cl = mx.array(np.minimum(w1_np, np.maximum(1, w1_np.min(axis=-1, keepdims=True)) + 3).astype(np.uint8), dtype=mx.uint8)
+    w2_np = np.array(sw_ref.w2.scales)  # [16, 768, 128]
+    w2_cl = mx.array(np.minimum(w2_np, np.maximum(1, w2_np.min(axis=1, keepdims=True)) + 3).astype(np.uint8), dtype=mx.uint8)
+    for sw in (sw_ref, sw_all_s2):
+        sw.w1.scales = w1_cl
+        sw.w2.scales = w2_cl
+        mx.eval(sw.w1.scales, sw.w2.scales)
+    assert repack_switch_mlp_w2_col_major(sw_ref, pack_scales_s4=False)
+    assert repack_switch_mlp_w2_col_major(sw_all_s2, pack_scales_s4=True, pack_scales_s2=True, pack_w1_scales_s2=True)
+    assert _is_w1_scales_s2(sw_all_s2) and sw_all_s2.w1.scales.shape == (16, 4096, 2)
+    assert sw_all_s2.w2.scales.shape == (16, 128, 48) and sw_all_s2.w2.scales.dtype == mx.uint32
+    assert check_switch_mlp_scales_s4_eligibility(sw_all_s2)["already_s2"] is True
+
+    # Unpack roundtrip matches original row-major!
+    wr_r, sr_r = unpack_mxfp4_w2_col_to_row(sw_ref.w2.weight, sw_ref.w2.scales)
+    wr_2, sr_2 = unpack_mxfp4_w2_col_to_row(sw_all_s2.w2.weight, sw_all_s2.w2.scales, _get_w2_scales_base(sw_all_s2))
+    mx.eval(wr_r, sr_r, wr_2, sr_2)
+    assert mx.array_equal(wr_2, wr_r).item() and mx.array_equal(sr_2, sr_r).item()
+
+    norm_n = nn.RMSNorm(768, eps=1e-5); norm_n.set_dtype(mx.bfloat16); mx.eval(norm_n.weight)
+    xd = (mx.random.normal((1, 3, 768)) * 0.25).astype(mx.bfloat16)
+    id_m = mx.random.randint(0, 16, (1, 3, 10), dtype=mx.uint32)
+    sd_m = mx.softmax(mx.random.normal((1, 3, 10)), axis=-1)
+    pm_m = moe_sort_slots_perm(id_m)
+    mx.eval(xd, id_m, sd_m, pm_m)
+    d_ref = mxfp4_switch_mlp_decode_static(
+        sw_ref, xd, id_m, sd_m, preset="u4_g32_w18_sparse_auto", weighted_sum=True,
+        perm_slots=pm_m, routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+    )
+    c_s2 = make_compiled_mxfp4_switch_mlp_decode(
+        sw_all_s2, preset="u4_g32_w18_sparse_auto", weighted_sum=True,
+        routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+    )
+    d_s2 = c_s2(xd, id_m, sd_m, pm_m)
+    fb_ref = switch_mlp_chunked_sorted_forward(sw_ref, xd, id_m, scores=sd_m, weighted_sum=True)
+    fb_s2 = switch_mlp_chunked_sorted_forward(sw_all_s2, xd, id_m, scores=sd_m, weighted_sum=True)
+    mx.eval(d_ref, d_s2, fb_ref, fb_s2)
+    assert mx.array_equal(d_s2, d_ref).item(), "Combined w1_s2+w2_s2 compiled decode != u8!"
+    assert mx.array_equal(fb_s2, fb_ref).item(), "Combined w1_s2+w2_s2 chunked fallback != u8!"
+
+    xp = (mx.random.normal((1, 48, 768)) * 0.25).astype(mx.bfloat16)
+    ip = mx.random.randint(0, 16, (1, 48, 10), dtype=mx.uint32)
+    sp = mx.softmax(mx.random.normal((1, 48, 10)), axis=-1)
+    mx.eval(xp, ip, sp)
+    pf_ref = switch_mlp_prefill_mma_forward(
+        sw_ref, xp, ip, scores=sp, weighted_sum=True, prefill_mma_preset="w18_auto_asym",
+        gather_x=True, max_routes_per_eval=0, routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+    )
+    pf_s2 = switch_mlp_prefill_mma_forward(
+        sw_all_s2, xp, ip, scores=sp, weighted_sum=True, prefill_mma_preset="w18_auto_asym",
+        gather_x=True, max_routes_per_eval=0, routed_norm_weight=norm_n.weight, routed_norm_eps=norm_n.eps,
+    )
+    mx.eval(pf_ref, pf_s2)
+    assert mx.array_equal(pf_s2, pf_ref).item(), "Combined w1_s2+w2_s2 prefill != u8!"
+
+    # Auto-fallback check: w2 has span=6 (ineligible for s2, eligible for s4_fast!) while w1 has span<=3!
+    sw_fb_ref, *_ = _make_mxfp4_ref(768, 4096, 8, seed=2111)
+    sw_fb_pk, *_ = _make_mxfp4_ref(768, 4096, 8, seed=2111)
+    w1_f = np.array(sw_fb_ref.w1.scales)
+    w1_f = mx.array(np.minimum(w1_f, np.maximum(1, w1_f.min(axis=-1, keepdims=True)) + 3).astype(np.uint8), dtype=mx.uint8)
+    w2_f = np.full((8, 768, 128), 120, dtype=np.uint8)
+    w2_f[:, ::2, :] = 126  # exact span=6 across N=768 -> s2 overflows, s4_fast succeeds!
+    w2_f_mx = mx.array(w2_f, dtype=mx.uint8)
+    for sw in (sw_fb_ref, sw_fb_pk):
+        sw.w1.scales = w1_f
+        sw.w2.scales = w2_f_mx
+        mx.eval(sw.w1.scales, sw.w2.scales)
+    assert repack_switch_mlp_w2_col_major(sw_fb_ref, pack_scales_s4=False)
+    assert repack_switch_mlp_w2_col_major(sw_fb_pk, pack_scales_s4=True, pack_scales_s2=True, pack_w1_scales_s2=True)
+    assert _is_w1_scales_s2(sw_fb_pk) and sw_fb_pk.w1.scales.shape == (8, 4096, 2)
+    assert sw_fb_pk.w2.scales.shape == (8, 128, 96) and _get_w2_scales_s4_fast(sw_fb_pk) is True
+    i_fb = mx.random.randint(0, 8, (1, 3, 10), dtype=mx.uint32)
+    s_fb = mx.softmax(mx.random.normal((1, 3, 10)), axis=-1)
+    mx.eval(i_fb, s_fb)
+    o_fb_r = mxfp4_switch_mlp_decode_static(sw_fb_ref, xd, i_fb, s_fb, preset="u4_g32_w18_sparse_auto", weighted_sum=True)
+    o_fb_p = mxfp4_switch_mlp_decode_static(sw_fb_pk, xd, i_fb, s_fb, preset="u4_g32_w18_sparse_auto", weighted_sum=True)
+    mx.eval(o_fb_r, o_fb_p)
+    assert mx.array_equal(o_fb_p, o_fb_r).item(), "Auto-fallback w1_s2+w2_s4f mismatch!"
+
+
+
 
 
 

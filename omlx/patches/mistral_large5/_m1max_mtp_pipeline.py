@@ -849,9 +849,27 @@ def is_mtp_fast_priming_enabled() -> bool:
 
 
 def is_mtp_last_row_enabled() -> bool:
-    """Env gate for W18-MTP-LASTROW 1L MTP last-row-only decode fold (`OMLX_M1MAX_MTP_LAST_ROW=1`)."""
+    """Env gate for W18-MTP-LASTROW + W21-3 unified 1L MTP fold (`OMLX_M1MAX_MTP_LAST_ROW=1`)."""
     raw = os.environ.get("OMLX_M1MAX_MTP_LAST_ROW", "1").strip().lower()
     return raw not in ("0", "false", "no", "off")
+
+
+def is_mtp_last_row_n1_enabled() -> bool:
+    """Env gate for W21-3 unified `n == 1` compiled 1L MTP fold (`OMLX_M1MAX_MTP_LAST_ROW_N1=1`)."""
+    raw = os.environ.get("OMLX_M1MAX_MTP_LAST_ROW_N1", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+_EMPTY_IDX_V_CACHE: dict[tuple[int, int, Any], mx.array] = {}
+
+
+def _get_empty_idx_v(batch: int, seq_len: int, dtype: Any) -> mx.array:
+    key = (int(batch), int(seq_len), dtype)
+    arr = _EMPTY_IDX_V_CACHE.get(key)
+    if arr is None:
+        arr = mx.zeros((int(batch), 1, int(seq_len), 0), dtype=dtype)
+        _EMPTY_IDX_V_CACHE[key] = arr
+    return arr
 
 
 def is_mtp_copy_skip_enabled() -> bool:
@@ -1028,8 +1046,8 @@ def _extract_single_layer_mtp_caches(cache: list[Any], has_indexer: bool) -> tup
     return c0, None
 
 
-def _eval_cache_buffers_async(kv_cache: Any, idx_cache: Any) -> None:
-    """Materialize ONLY KV/indexer cache tensors across super-long (>4096) chunks."""
+def _collect_cache_buffers(kv_cache: Any, idx_cache: Any) -> list[mx.array]:
+    """Collect active `mx.array` backing buffers on `kv_cache` / `idx_cache`."""
     arrs: list[mx.array] = []
     for c in (kv_cache, idx_cache):
         if c is None:
@@ -1037,8 +1055,15 @@ def _eval_cache_buffers_async(kv_cache: Any, idx_cache: Any) -> None:
         for val in vars(c).values():
             if isinstance(val, mx.array):
                 arrs.append(val)
+    return arrs
+
+
+def _eval_cache_buffers_async(kv_cache: Any, idx_cache: Any) -> list[mx.array]:
+    """Materialize ONLY KV/indexer cache tensors across super-long (>4096) chunks."""
+    arrs = _collect_cache_buffers(kv_cache, idx_cache)
     if arrs:
         mx.async_eval(*arrs)
+    return arrs
 
 
 def _mtp_last_row_hidden_lazy(
@@ -1167,6 +1192,7 @@ def prime_mtp_cache_and_last_hidden(
     keys = values = k_idx = None
     orig_res_last: Optional[mx.array] = None
     normed_last: Optional[mx.array] = None
+    lagged_bufs: Optional[list[mx.array]] = None
 
     for start in range(0, seq_len, step):
         end = min(seq_len, start + step)
@@ -1198,9 +1224,15 @@ def prime_mtp_cache_and_last_hidden(
         if end == seq_len:
             orig_res_last = res_c[:, -1:, :]
             normed_last = normed_c[:, -1:, :]
+            if lagged_bufs:
+                mx.eval(*lagged_bufs)
         else:
-            # Super-long (>4096) call: async-flush ONLY tiny KV/indexer cache tensors!
-            _eval_cache_buffers_async(kv_cache, idx_cache)
+            # Super-long (>chunk_size, e.g. 256K) call: 1-chunk lagged backpressure keeps
+            # GPU overlapped while bounding live intermediate scratch to <= 2 chunks (~60 MiB)!
+            cur_bufs = _eval_cache_buffers_async(kv_cache, idx_cache)
+            if lagged_bufs:
+                mx.eval(*lagged_bufs)
+            lagged_bufs = cur_bufs
 
     assert keys is not None and values is not None
     assert orig_res_last is not None and normed_last is not None
@@ -1272,10 +1304,16 @@ def _mtp_lastrow_layer_info(
 
 
 class CompiledMTPLastRowFold:
-    """Static `mx.compile` tapes for `W18-MTP-LASTROW` (`n = 2..16`) & `W18-COPY-SKIP`.
+    """Unified static `mx.compile` tapes for `W18-MTP-LASTROW` + `W21-3` (`n = 1..16`) & `W18-COPY-SKIP`.
 
-    Uses the proven 2-stage warmup -> trace -> compiled lifecycle with automatic
-    fallback on any unsupported shape/device. Attached lazily to `mtp._m1max_w18_lastrow_fold`.
+    - At ``n == 1`` (`m == 0` folds AND every `j >= 1` speculative draft step): runs ONE unsplit
+      ``attn.qkv_proj`` inside the compiled prologue (0 weight slice, 0 extra dispatch) and shares
+      the EXACT same hot compiled ``M = 1`` epilogue (``o_proj + post_ln + 1L MoE [W19-DUAL-GD] +
+      mtp.norm``) as ``n = 2..16``!
+    - At ``n = 2..16``: computes KV/indexer on all ``n`` rows and Q/SparseMQA/``o_proj``/MoE ONLY
+      on row ``-1`` (``0.00e+00`` bit-exact!).
+    - Uses the proven 2-stage warmup -> trace -> compiled lifecycle with automatic fallback on
+      any unsupported shape/device. Attached lazily to ``mtp._m1max_w18_lastrow_fold``.
     """
 
     def __init__(self, mtp: Any, *, max_compile_n: int = 16) -> None:
@@ -1286,6 +1324,7 @@ class CompiledMTPLastRowFold:
         self._cache_only_slots: dict[tuple[Any, ...], list[Any]] = {}
         self._stats: dict[str, int] = {
             "lastrow_calls": 0,
+            "n1_calls": 0,
             "cache_only_calls": 0,
             "warmup_calls": 0,
             "trace_calls": 0,
@@ -1333,27 +1372,44 @@ class CompiledMTPLastRowFold:
         q_size = int(attn.q_size)
         k_size = int(attn.k_size)
         v_size = int(attn.v_size)
-        kv = _project_linear_row_slice_cached(
-            attn, attn.qkv_proj, normed_all, q_size, q_size + k_size + v_size, tag="kv"
-        )
-        k_new, v_new = mx.split(kv, [k_size], axis=-1)
-        k_new = k_new.reshape(
-            batch, seq_len, int(attn.num_kv_heads), int(attn.head_dim)
-        ).transpose(0, 2, 1, 3)
-        v_new = v_new.reshape(
-            batch, seq_len, int(attn.num_kv_heads), int(attn.v_head_dim)
-        ).transpose(0, 2, 1, 3)
-
-        # Row -1 ONLY (M = 1): Q projection (+ optional indexer Q/W + shortcut_norm)
-        res_last = res_all[:, -1:, :]
-        normed_last = normed_all[:, -1:, :]
-        q_last = (
-            _project_linear_row_slice_cached(
-                attn, attn.qkv_proj, normed_last, 0, q_size, tag="q"
+        if seq_len == 1:
+            # W21-3: Single unsplit qkv_proj matmul at n == 1 (m=0 fold & j>=1 draft chain steps)!
+            # Avoids splitting qkv_proj into 2 matmuls while compiling the entire prologue in 1 tape!
+            qkv = attn.qkv_proj(normed_all)
+            q_raw, k_raw, v_raw = mx.split(qkv, [q_size, q_size + k_size], axis=-1)
+            q_last = q_raw.reshape(
+                batch, 1, int(attn.num_heads), int(attn.head_dim)
+            ).transpose(0, 2, 1, 3)
+            k_new = k_raw.reshape(
+                batch, 1, int(attn.num_kv_heads), int(attn.head_dim)
+            ).transpose(0, 2, 1, 3)
+            v_new = v_raw.reshape(
+                batch, 1, int(attn.num_kv_heads), int(attn.v_head_dim)
+            ).transpose(0, 2, 1, 3)
+            res_last = res_all
+            normed_last = normed_all
+        else:
+            kv = _project_linear_row_slice_cached(
+                attn, attn.qkv_proj, normed_all, q_size, q_size + k_size + v_size, tag="kv"
             )
-            .reshape(batch, 1, int(attn.num_heads), int(attn.head_dim))
-            .transpose(0, 2, 1, 3)
-        )
+            k_new, v_new = mx.split(kv, [k_size], axis=-1)
+            k_new = k_new.reshape(
+                batch, seq_len, int(attn.num_kv_heads), int(attn.head_dim)
+            ).transpose(0, 2, 1, 3)
+            v_new = v_new.reshape(
+                batch, seq_len, int(attn.num_kv_heads), int(attn.v_head_dim)
+            ).transpose(0, 2, 1, 3)
+
+            # Row -1 ONLY (M = 1): Q projection (+ optional indexer Q/W + shortcut_norm)
+            res_last = res_all[:, -1:, :]
+            normed_last = normed_all[:, -1:, :]
+            q_last = (
+                _project_linear_row_slice_cached(
+                    attn, attn.qkv_proj, normed_last, 0, q_size, tag="q"
+                )
+                .reshape(batch, 1, int(attn.num_heads), int(attn.head_dim))
+                .transpose(0, 2, 1, 3)
+            )
 
         outs: list[mx.array] = [k_new, v_new, res_last, q_last]
         if has_indexer:
@@ -1497,10 +1553,14 @@ class CompiledMTPLastRowFold:
         layer0, attn, indexer, kv_cache, idx_cache = info
         batch = int(inputs_embeds.shape[0])
         seq_len = int(inputs_embeds.shape[1])
-        if seq_len <= 1:
+        if seq_len <= 0 or int(hidden_states.shape[1]) != seq_len:
+            return None
+        if seq_len == 1 and not is_mtp_last_row_n1_enabled():
             return None
 
         self._stats["lastrow_calls"] += 1
+        if seq_len == 1:
+            self._stats["n1_calls"] += 1
 
         # Super-long (>max_compile_n) fallback: reuse chunked zero-MoE priming path
         if seq_len > self.max_compile_n:
@@ -1524,7 +1584,7 @@ class CompiledMTPLastRowFold:
         allow_compile = (
             mx.default_device() == mx.gpu
             and batch == 1
-            and 2 <= seq_len <= self.max_compile_n
+            and 1 <= seq_len <= self.max_compile_n
             and inputs_embeds.dtype in (mx.bfloat16, mx.float16)
             and hidden_states.dtype == inputs_embeds.dtype
         )
@@ -1585,7 +1645,7 @@ class CompiledMTPLastRowFold:
         k_idx = None
         if has_indexer and ki_new is not None:
             k_idx, _ = idx_cache.update_and_fetch(
-                ki_new, mx.zeros((batch, 1, seq_len, 0), dtype=ki_new.dtype)
+                ki_new, _get_empty_idx_v(batch, seq_len, ki_new.dtype)
             )
 
         kv_len = int(keys.shape[2])
@@ -1677,8 +1737,10 @@ class CompiledMTPLastRowFold:
 
         if seq_len > self.max_compile_n:
             # Chunked uncompiled cache-only update for wide copy/prefill windows
+            # with 1-chunk lagged backpressure (caps live scratch <= 2 chunks even at 256K).
             step = 4096
             keys = values = k_idx = None
+            lagged_bufs: Optional[list[mx.array]] = None
             for start in range(0, seq_len, step):
                 end = min(seq_len, start + step)
                 ie_c = inputs_embeds[:, start:end]
@@ -1693,7 +1755,12 @@ class CompiledMTPLastRowFold:
                         outs[2], mx.zeros((batch, 1, c_len, 0), dtype=outs[2].dtype)
                     )
                 if end < seq_len:
-                    _eval_cache_buffers_async(kv_cache, idx_cache)
+                    cur_bufs = _eval_cache_buffers_async(kv_cache, idx_cache)
+                    if lagged_bufs:
+                        mx.eval(*lagged_bufs)
+                    lagged_bufs = cur_bufs
+                elif lagged_bufs:
+                    mx.eval(*lagged_bufs)
             assert keys is not None and values is not None
             return (keys, values, k_idx) if k_idx is not None else (keys, values)
 
@@ -1733,7 +1800,7 @@ class CompiledMTPLastRowFold:
         keys, values = kv_cache.update_and_fetch(outs[0], outs[1])
         if has_indexer:
             k_idx, _ = idx_cache.update_and_fetch(
-                outs[2], mx.zeros((batch, 1, seq_len, 0), dtype=outs[2].dtype)
+                outs[2], _get_empty_idx_v(batch, seq_len, outs[2].dtype)
             )
             return (keys, values, k_idx)
         return (keys, values)
@@ -1753,14 +1820,20 @@ def mtp_fold_last_row_only(
     hidden_states: mx.array,
     cache: Optional[list[Any]],
 ) -> Optional[mx.array]:
-    """W18-MTP-LASTROW: 0.00e+00 bit-exact last-row-only 1L MTP fold returning `(B, 1, H)`.
+    """W18-MTP-LASTROW + W21-3: 0.00e+00 bit-exact unified 1L MTP fold (`n = 1..16`) returning `(B, 1, H)`.
 
-    Returns `None` when ineligible (`seq_len <= 1`, `cache is None`, `len(mtp.layers) != 1`,
+    - ``n == 1`` (`m == 0` folds & `j >= 1` draft chain steps): unsplit 1-matmul `qkv_proj` in
+      compiled prologue + shared hot compiled `M = 1` epilogue (disable with `OMLX_M1MAX_MTP_LAST_ROW_N1=0`).
+    - ``n >= 2``: KV/indexer on all `n` rows; Q/SparseMQA/`o_proj`/MoE ONLY on row `-1`.
+    Returns `None` when ineligible (`seq_len <= 0`, `cache is None`, `len(mtp.layers) != 1`,
     or `OMLX_M1MAX_MTP_LAST_ROW=0`), signalling caller to run normal `mtp(...)`.
     """
     if not is_mtp_last_row_enabled():
         return None
-    if cache is None or int(inputs_embeds.shape[1]) <= 1:
+    if cache is None:
+        return None
+    seq_len = int(inputs_embeds.shape[1])
+    if seq_len <= 0 or (seq_len == 1 and not is_mtp_last_row_n1_enabled()):
         return None
     return _get_lastrow_folder(mtp).fold_last_row(inputs_embeds, hidden_states, cache)
 

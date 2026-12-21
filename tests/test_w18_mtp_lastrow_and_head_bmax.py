@@ -33,9 +33,9 @@ from mlx.utils import tree_map
 import numpy as np
 import pytest
 
-import omlx.patches.mistral_large5._m1max_mtp_adaptive as adap
-import omlx.patches.mistral_large5._m1max_mtp_fast as fast
-import omlx.patches.mistral_large5._m1max_mtp_pipeline as pipe
+from omlx.patches.mistral_large5 import _m1max_mtp_adaptive as adap
+from omlx.patches.mistral_large5 import _m1max_mtp_fast as fast
+from omlx.patches.mistral_large5 import _m1max_mtp_pipeline as pipe
 
 
 # ---------------------------------------------------------------------------
@@ -359,35 +359,48 @@ def test_w18_mtp_lastrow_bit_exact_parity_and_m1_moe(monkeypatch, q8_proj):
 
 
 def test_w18_coarse_draft_head_hidden_wires_lastrow_and_env_toggle(monkeypatch):
-    """MistralCoarseDraftHead.hidden() auto-routes n>=2 to W18-MTP-LASTROW & honors env=0."""
+    """MistralCoarseDraftHead.hidden() auto-routes n=1..16 to CompiledMTPLastRowFold & honors env=0."""
     mx.random.seed(1802)
     lang = _MockLang(vocab=512, hidden=128, topk=8, q8_proj=True)
     _cast_bf16_params(lang.mtp)
     _cast_bf16_params(lang.model.embed_tokens)
 
     monkeypatch.setenv("OMLX_M1MAX_MTP_LAST_ROW", "1")
+    monkeypatch.setenv("OMLX_M1MAX_MTP_LAST_ROW_N1", "1")
     fast.refresh_mtp_fast_env()
 
     head = fast.MistralCoarseDraftHead(lang, lang.mtp, mode="symq1", candidates=64)
     cache = lang.mtp.make_cache()
 
-    # n=1 uses normal mtp(...)
+    # W21-3 default ON: n=1 auto-routes to CompiledMTPLastRowFold (0 eager full_calls!)
     h1 = (mx.random.normal((1, 1, 128)) * 0.5).astype(mx.bfloat16)
     t1 = mx.array([[3]], dtype=mx.uint32)
     src1, hh1 = head.hidden(h1, t1, cache)
     mx.eval(src1, hh1)
-    assert lang.mtp.full_calls == 1
+    assert lang.mtp.full_calls == 0
+    assert src1.shape == (1, 1, 128) and hh1.shape == (1, 1, 128)
+    assert cache[0].offset == 1
 
-    # n=3 auto-routes to W18-MTP-LASTROW (0 extra full_calls, returns (1, 1, 128)!)
+    # n=3 auto-routes to CompiledMTPLastRowFold (shares exact same M=1 epilogue slot!)
     h3 = (mx.random.normal((1, 3, 128)) * 0.5).astype(mx.bfloat16)
     t3 = mx.array([[4, 5, 6]], dtype=mx.uint32)
     src3, hh3 = head.hidden(h3, t3, cache)
     mx.eval(src3, hh3)
-    assert lang.mtp.full_calls == 1
+    assert lang.mtp.full_calls == 0
     assert src3.shape == (1, 1, 128) and hh3.shape == (1, 1, 128)
     assert cache[0].offset == 4
 
-    # Env disable OMLX_M1MAX_MTP_LAST_ROW=0 cleanly reverts to full mtp(...)
+    # Env disable OMLX_M1MAX_MTP_LAST_ROW_N1=0 reverts ONLY n=1 to full mtp(...) (n>=2 stays fast!)
+    monkeypatch.setenv("OMLX_M1MAX_MTP_LAST_ROW_N1", "0")
+    fast.refresh_mtp_fast_env()
+    src1_off, hh1_off = head.hidden(h1, t1, cache)
+    mx.eval(src1_off, hh1_off)
+    assert lang.mtp.full_calls == 1
+    src3_on, hh3_on = head.hidden(h3, t3, cache)
+    mx.eval(src3_on, hh3_on)
+    assert lang.mtp.full_calls == 1
+
+    # Env disable OMLX_M1MAX_MTP_LAST_ROW=0 cleanly reverts ALL n to full mtp(...)
     monkeypatch.setenv("OMLX_M1MAX_MTP_LAST_ROW", "0")
     fast.refresh_mtp_fast_env()
     src2, hh2 = head.hidden(h3[:, :2], t3[:, :2], cache)
@@ -940,3 +953,68 @@ def test_w19_monte_carlo_40k_pure_topp_coding_zero_bias(monkeypatch):
         )
         assert tv < 1.8 * exp_tv_null + 0.002, f"j={j} TV={tv:.5f} >= {1.8*exp_tv_null+0.002:.5f}"
         assert p_val > 0.002, f"j={j} chi2={chi2:.2f}, df={df}, p={p_val:.5f}"
+
+
+# ---------------------------------------------------------------------------
+# 5. W21-3: Unified CompiledMTPLastRowFold(n = 1..16) — n=1 unsplit qkv_proj
+#    + shared hot compiled M=1 epilogue across m=0 folds & j>=1 draft chains!
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("q8_proj", [True, False])
+def test_w21_unified_lastrow_n1_and_k3_chain_bit_exact(monkeypatch, q8_proj):
+    """W21-3: Unified CompiledMTPLastRowFold(n=1..16) is bit-exact across m=0 & K=3 draft chains!"""
+    monkeypatch.setenv("OMLX_M1MAX_MTP_LAST_ROW", "1")
+    monkeypatch.setenv("OMLX_M1MAX_MTP_LAST_ROW_N1", "1")
+    fast.refresh_mtp_fast_env()
+
+    mx.random.seed(2103 + int(q8_proj))
+    mtp = _MockMTP(hidden_size=128, topk=8, q8_proj=q8_proj)
+    _cast_bf16_params(mtp)
+
+    c_ref = mtp.make_cache()
+    c_fast = mtp.make_cache()
+
+    # Step 1: Pure n == 1 calls BEFORE any n >= 2 call (both kv <= topk and kv > topk!)
+    # Verifies unsplit qkv_proj creates ZERO weight slices when only n==1 runs!
+    for step in range(12):
+        ie = (mx.random.normal((1, 1, 128)) * 0.5).astype(mx.bfloat16)
+        hs = (mx.random.normal((1, 1, 128)) * 0.5).astype(mx.bfloat16)
+        mx.eval(ie, hs)
+
+        out_ref = mtp(ie, hs, cache=c_ref)
+        out_fast = pipe.mtp_fold_last_row_only(mtp, ie, hs, cache=c_fast)
+        assert out_fast is not None and out_fast.shape == (1, 1, 128)
+        mx.eval(out_ref, out_fast, c_ref[0].keys, c_fast[0].keys, c_ref[1].keys, c_fast[1].keys)
+
+        h_diff = float(mx.max(mx.abs(out_fast.astype(mx.float32) - out_ref.astype(mx.float32))).item())
+        k_diff = float(mx.max(mx.abs(c_fast[0].keys.astype(mx.float32) - c_ref[0].keys.astype(mx.float32))).item())
+        ki_diff = float(mx.max(mx.abs(c_fast[1].keys.astype(mx.float32) - c_ref[1].keys.astype(mx.float32))).item())
+        assert h_diff <= 2e-2, f"W21-3 n=1 hidden mismatch at step={step}: {h_diff}"
+        assert k_diff <= 1e-4, f"W21-3 n=1 kv_cache mismatch at step={step}: {k_diff}"
+        assert ki_diff <= 1e-4, f"W21-3 n=1 idx_cache mismatch at step={step}: {ki_diff}"
+
+    # Verify ZERO weight slices were cached on self_attn during pure n == 1 execution!
+    assert getattr(mtp.layers[0].self_attn, "_m1max_row_slice_cache", None) is None
+
+    # Step 2: Full K=3 speculative cycle (n=3 fold followed by j=1 n=1 & j=2 n=1 chain steps)
+    for n in (3, 1, 1, 2, 1, 4, 1):
+        ie = (mx.random.normal((1, n, 128)) * 0.5).astype(mx.bfloat16)
+        hs = (mx.random.normal((1, n, 128)) * 0.5).astype(mx.bfloat16)
+        mx.eval(ie, hs)
+
+        out_ref = mtp(ie, hs, cache=c_ref)[:, -1:, :]
+        out_fast = pipe.mtp_fold_last_row_only(mtp, ie, hs, cache=c_fast)
+        assert out_fast is not None and out_fast.shape == (1, 1, 128)
+        mx.eval(out_ref, out_fast, c_ref[0].keys, c_fast[0].keys)
+        h_diff = float(mx.max(mx.abs(out_fast.astype(mx.float32) - out_ref.astype(mx.float32))).item())
+        assert h_diff <= 2e-2, f"W21-3 mixed chain mismatch at n={n}: {h_diff}"
+
+    st = mtp._m1max_w18_lastrow_fold.stats()
+    assert st["n1_calls"] == 16
+    assert st["lastrow_calls"] == 19
+    if mx.default_device() == mx.gpu:
+        # ALL n = 1, 2, 3, 4 calls MUST share 1 single hot compiled M=1 epilogue slot!
+        assert st["epilogue_slots"] == 1
+        assert st["compiled_calls"] >= 15
+        assert st["fallback_calls"] == 0

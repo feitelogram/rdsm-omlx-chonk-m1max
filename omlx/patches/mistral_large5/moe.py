@@ -22,7 +22,9 @@ from ._m1max_bf16_kernels import (
     skinny_bf16_gemv,
 )
 from ._m1max_moe_kernels import (
+    can_use_dual_gate_down,
     can_use_mxfp4_lut_fast_path,
+    project_moe_dual_gate_down,
     moe_route_and_sort_topk10,
     moe_route_topk10_sigmoid_bias,
     mxfp4_switch_mlp_forward,
@@ -59,7 +61,7 @@ class ClampedReLU2FeedForward(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         if (
             not self.training
-            and x.dtype == mx.bfloat16
+            and x.dtype in (mx.bfloat16, mx.float16)
             and mx.default_device() == mx.gpu
         ):
             rows = x.size // x.shape[-1] if x.ndim >= 2 and x.shape[-1] > 0 else 0
@@ -75,7 +77,29 @@ class ClampedReLU2FeedForward(nn.Module):
                 n_out = self.w1.weight.shape[0]
                 w_bits = int(getattr(self.w1, "bits", 8))
                 w_gs = int(getattr(self.w1, "group_size", 64))
-                if w_bits == 8 and ((n_out <= 4096 and rows <= 5) or (n_out > 4096 and rows <= 3)):
+                if w_bits == 8 and n_out > 4096 and 1 <= rows <= 5:
+                    # C26 pure-bf16 exact-FP32 G13 winners for 4L Q8 dense_w1+cr (beats C25b across ALL M=1..5!):
+                    _dw1_map = {
+                        1: "p8_r2_u4_fpre",
+                        2: "p16_r2_fpre",
+                        3: "p8_r2_u4_fpre_bfu4",
+                        4: "p16_r2_fpre_t128_bfu4",
+                        5: "p8_r2_u4_fpre_t128_bfu4",
+                    }
+                    h = q8_gemv_crelu2(
+                        x,
+                        self.w1.weight,
+                        self.w1.scales,
+                        self.w1.biases,
+                        self.clamp_scale,
+                        group_size=w_gs,
+                        bits=8,
+                        force_custom_m1=True,
+                        variant=_dw1_map[rows],
+                        out_dtype=x.dtype,
+                    )
+                    return self.w2(h)
+                if w_bits == 8 and n_out <= 4096 and 1 <= rows <= 5:
                     h = q8_gemv_crelu2(
                         x,
                         self.w1.weight,
@@ -88,9 +112,13 @@ class ClampedReLU2FeedForward(nn.Module):
                         variant="u8x16_m",
                     )
                     return self.w2(h)
-                if w_bits == 4 and n_out <= 4096 and rows in (2, 3):
-                    # W18 real M1 Max G13 winners: m1_h2c_rx_v8_r4 @ M=2 (1.42ms/28L) & r2_hpre_u2 @ M=3 (1.72ms/28L)!
-                    _sw1_var = "m1_h2c_rx_v8_r4" if rows == 2 else "r2_hpre_u2"
+                if w_bits == 4 and n_out <= 4096 and 1 <= rows <= 3:
+                    # C26 pure-bf16 exact-FP32 G13 winners for 28L Q4 shared_w1+cr (M=1 1.11x -0.15ms, M=2 1.25x stk, M=3 1.35x stk!):
+                    _sw1_map = {
+                        1: "p8_r2_u4_fpre_t128_bfu4",
+                        2: "p16_r2_fpre_bfu4",
+                        3: "p16_r2_fpre_t128_bfu4",
+                    }
                     h = q8_gemv_crelu2(
                         x,
                         self.w1.weight,
@@ -100,7 +128,8 @@ class ClampedReLU2FeedForward(nn.Module):
                         group_size=w_gs,
                         bits=4,
                         force_custom_m1=True,
-                        variant=_sw1_var,
+                        variant=_sw1_map[rows],
+                        out_dtype=x.dtype,
                     )
                     return self.w2(h)
                 if 17 <= rows <= 127:
@@ -425,27 +454,39 @@ class MistralLatentMoE(nn.Module):
                     norm_topk_prob=self.norm_topk_prob,
                 )
         elif not self.training and mx.default_device() == mx.gpu and shortcut_input.dtype in (mx.bfloat16, mx.float16):
-            gate_logits = self.gate(shortcut_input)
             if (
-                rows in (3, 5)
-                and not is_nax_available()
-                and shortcut_input.dtype == mx.bfloat16
-                and is_q8_affine_linear(self.routed_expert_down_proj)
-                and int(self.routed_expert_down_proj.weight.shape[0]) == 768
-                and int(shortcut_input.shape[-1]) == 3072
+                not is_nax_available()
+                and os.environ.get("OMLX_M1MAX_DUAL_GD", "1") != "0"
+                and can_use_dual_gate_down(self, shortcut_input)
             ):
-                _down = self.routed_expert_down_proj
-                routed_in = q8_routed_down_half(
-                    shortcut_input,
-                    _down.weight,
-                    _down.scales,
-                    _down.biases,
-                    group_size=_down.group_size,
-                    variant="r2s2" if rows == 3 else "r2s4",
+                # W19-DUAL-GD: 1-dispatch Q8/Q4 routed_down (fp16=x_half) + BF16 router (-29 dispatches/cyc, 0.00e+00 exact!)
+                _dual_var = "u2_hx_r2s2" if rows <= 3 else "u2_fpre_r4s2"
+                gate_logits, routed_in = project_moe_dual_gate_down(
+                    self, shortcut_input, variant=_dual_var
                 )
                 x_half = routed_in
             else:
-                routed_in = self.routed_expert_down_proj(shortcut_input)
+                gate_logits = self.gate(shortcut_input)
+                if (
+                    rows in (3, 5)
+                    and not is_nax_available()
+                    and shortcut_input.dtype in (mx.bfloat16, mx.float16)
+                    and is_q8_affine_linear(self.routed_expert_down_proj)
+                    and int(self.routed_expert_down_proj.weight.shape[0]) == 768
+                    and int(shortcut_input.shape[-1]) == 3072
+                ):
+                    _down = self.routed_expert_down_proj
+                    routed_in = q8_routed_down_half(
+                        shortcut_input,
+                        _down.weight,
+                        _down.scales,
+                        _down.biases,
+                        group_size=_down.group_size,
+                        variant="r2s2" if rows == 3 else "r2s4",
+                    )
+                    x_half = routed_in
+                else:
+                    routed_in = self.routed_expert_down_proj(shortcut_input)
             if 1 <= rows <= 6 and not is_nax_available():
                 if x_half is None and routed_in.dtype == mx.bfloat16:
                     inds, weights, perm_slots, x_half = moe_route_and_sort_topk10(
@@ -507,7 +548,7 @@ class MistralLatentMoE(nn.Module):
                 and shared_out.dtype == mx.bfloat16
             ):
                 up = self.routed_expert_up_proj
-                _up_var = "r4_fpre" if rows == 1 else ("r4_qdot" if rows <= 3 else "u8x16_m")
+                _up_var = "r4_fpre" if rows == 1 else ("r4_qdot" if rows == 2 else ("p16_r4_fpre_t128_bfu4" if rows == 3 else "u8x16_m"))
                 return q8_gemv_add(
                     routed_normed,
                     up.weight,

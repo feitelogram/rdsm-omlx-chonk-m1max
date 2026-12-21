@@ -252,7 +252,7 @@ def test_w16_adaptive_gamma_auto_reads_live_depth_seed(monkeypatch):
 
 
 def test_w16_apple7_barrier_guard_and_k256_fused_sampler_parity():
-    """Zero simdgroup_barrier / NAX / bfloat8x8 in MTP Metal kernels + K=256 exact parity."""
+    """Zero simdgroup_barrier / NAX / bfloat8x8 in mtp-spec Metal kernels + K=256 exact parity."""
     for name, src in (
         ("_MINP_STAGE1_SOURCE", _MINP_STAGE1_SOURCE),
         ("_MINP_STAGE2_SOURCE", _MINP_STAGE2_SOURCE),

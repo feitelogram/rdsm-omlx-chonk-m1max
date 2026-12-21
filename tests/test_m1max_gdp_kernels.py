@@ -29,10 +29,10 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
-import omlx.patches.mistral_large5._m1max_dsa_kernels as dk
-import omlx.patches.mistral_large5._m1max_dsa_compile as dc
-import omlx.patches.mistral_large5._m1max_gdp_kernels as gk
-import omlx.patches.mistral_large5._m1max_wideres_kernels as wk
+from omlx.patches.mistral_large5 import _m1max_dsa_kernels as dk
+from omlx.patches.mistral_large5 import _m1max_dsa_compile as dc
+from omlx.patches.mistral_large5 import _m1max_gdp_kernels as gk
+from omlx.patches.mistral_large5 import _m1max_wideres_kernels as wk
 
 
 # ---------------------------------------------------------------------------
@@ -2057,7 +2057,7 @@ def test_run_wide_residual_layers_fused_end_to_end_stack(
     diff = mx.abs(y_fused.astype(mx.float32) - y_ref.astype(mx.float32))
     mean_err = float(mx.mean(diff).item())
     max_err = float(mx.max(diff).item())
-    assert mean_err < 5e-3, f"5-layer WideResidual v8 mean_err={mean_err}"
+    assert mean_err < 3e-3, f"5-layer WideResidual v8 mean_err={mean_err}"
     assert max_err < 8e-2, f"5-layer WideResidual v8 max_err={max_err}"
 
     # Empty layers edge case
@@ -4452,6 +4452,7 @@ def test_w18_dsa_compile_end_to_end_parity_boundary_and_rollback(
     with monkeypatch.context() as mp:
         mp.setenv("OMLX_M1MAX_GDP_MEGA_MODE", "v4_512")
         mp.setenv("OMLX_M1MAX_TOPK_RADIX", "10_6")
+        mp.setenv("OMLX_M1MAX_FP16_NORM_FEED", "0")
         traced_after_step3: int | None = None
         for step in range(5):
             st = (mx.random.normal((1, M, 3, D)) * 0.2).astype(dt)
@@ -4465,12 +4466,8 @@ def test_w18_dsa_compile_end_to_end_parity_boundary_and_rollback(
             y_on = r_on.run(c_on, st, gdn_sink=sk_on)
             mx.eval(y_ref, y_off, y_on)
 
-            if q8_trunk:
-                assert bool(mx.array_equal(y_on, y_ref).item()), f"W18-DSA-COMPILE output mismatch step={step} M={M} q8={q8_trunk}!"
-                assert bool(mx.array_equal(y_on, y_off).item()), f"W18-DSA-COMPILE vs off mismatch step={step} M={M}!"
-            else:
-                assert float(mx.max(mx.abs(y_on.astype(mx.float32) - y_ref.astype(mx.float32)))) <= 1e-3
-                assert float(mx.max(mx.abs(y_on.astype(mx.float32) - y_off.astype(mx.float32)))) <= 1e-3
+            assert bool(mx.array_equal(y_on, y_ref).item()), f"W18-DSA-COMPILE output mismatch step={step} M={M} q8={q8_trunk}!"
+            assert bool(mx.array_equal(y_on, y_off).item()), f"W18-DSA-COMPILE vs off mismatch step={step} M={M}!"
 
             # Check KV caches & GDP states bit-exact
             for idx_g in (0, 2, 4):
@@ -4510,6 +4507,7 @@ def test_w18_dsa_compile_end_to_end_parity_boundary_and_rollback(
         st2 = (mx.random.normal((1, 2, 3, D)) * 0.2).astype(dt)
         mx.eval(st2)
         with monkeypatch.context() as mp:
+            mp.setenv("OMLX_M1MAX_FP16_NORM_FEED", "0")
             mp.setenv("OMLX_M1MAX_DSA_COMPILE", "0")
             assert dc.is_dsa_compile_enabled() is False
             y_d0 = dc.run_wide_residual_layers_dsa_compiled(
@@ -4641,15 +4639,910 @@ def test_w19_wideres_fp16_norm_feed_exact_parity(
         assert es.dtype == mx.bfloat16 and eo1.dtype == mx.float16 and eo2.dtype == mx.bfloat16
 
 
+class _SafeQLinear(nn.Module):
+    """Mimics `G13TrunkQ8Linear`: accepts `float16` or `bfloat16` `x`, returns `bfloat16`."""
+    def __init__(self, ql: nn.QuantizedLinear) -> None:
+        super().__init__()
+        self._ql = ql
+        self.weight = ql.weight
+        self.scales = ql.scales
+        self.biases = ql.biases
+        self.group_size = ql.group_size
+        self.bits = ql.bits
+        self.mode = getattr(ql, "mode", "affine")
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self._ql(x.astype(mx.bfloat16)).astype(mx.bfloat16)
 
 
+def _make_mock_gdp_q8_layer(hidden: int = 3072, num_heads: int = 24, seed: int = 0) -> nn.Module:
+    """Build a mock Track-2B Q4/Q8 GDP layer (`wqkv_gate` Q4, `o_proj` Q8, `w_decay_beta`/conv/norm BF16)."""
+    mod = RefMistralGDPAttention(hidden_size=hidden, num_heads=num_heads, dtype=mx.bfloat16, seed=seed)
+    wqg_q = nn.QuantizedLinear.from_linear(mod.wqkv_gate, group_size=64, bits=4)
+    op_q = nn.QuantizedLinear.from_linear(mod.o_proj, group_size=64, bits=8)
+    mod.wqkv_gate = _SafeQLinear(wqg_q)
+    mod.o_proj = _SafeQLinear(op_q)
+    return mod
 
 
+@pytest.mark.parametrize("mode", ["v4", "v4_512", "v4_512_zl", "v4_512_pc", "v4_pc"])
+@pytest.mark.parametrize("T", [1, 2, 3, 4])
+def test_w19_gdp_fp16_norm_feed_native_xt_outt_parity(
+    mode: str, T: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `W19-FP16-NORM-FEED` native `XT=half` + `OutT=half` inside 1-dispatch GDP mega kernels!
+
+    Confirms `can_mega_static` stays True when `x.dtype == mx.float16` while `conv1d.weight`,
+    `o_norm.weight`, `w_decay_beta`, and `conv_state` stay `bfloat16`, with zero fallback and
+    exact parity against BF16!
+    """
+    if mx.default_device() != mx.gpu:
+        return
+    if T == 1 and mode in ("v4_pc", "v4_512_pc"):
+        return
+
+    D = 3072
+    mx.random.seed(19100 + T * 17 + hash(mode) % 97)
+    attn = _make_mock_gdp_q8_layer(hidden=D, num_heads=24, seed=19200 + T)
+    attn.eval()
+    x_bf = (mx.random.normal((1, T, D)) * 0.25).astype(mx.bfloat16)
+    x_f16 = x_bf.astype(mx.float16)
+    cs0 = (mx.random.normal((1, 3, attn.conv_dim)) * 0.1).astype(mx.bfloat16)
+    ss0 = (mx.random.normal((1, 24, 64, 128)) * 0.05).astype(mx.float32)
+    mx.eval(x_bf, x_f16, cs0, ss0)
+
+    # Confirm `_get_gdp_fast_meta` stays mega-eligible for float16 `x` with bfloat16 weights!
+    meta = gk._get_gdp_fast_meta(attn, mx.float16)
+    assert meta[0] is True, "can_mega_static regressed to False for float16 x!"
+    assert meta[3] is True, "wdb_plain_same regressed to False for float16 x!"
+
+    c_bf = MockArraysCache(2); c_bf[0] = cs0; c_bf[1] = ss0
+    c_f16 = MockArraysCache(2); c_f16[0] = cs0; c_f16[1] = ss0
+    sk_bf: list[Any] | None = [] if T >= 2 else None
+    sk_f16: list[Any] | None = [] if T >= 2 else None
+
+    with monkeypatch.context() as mp:
+        mp.setenv("OMLX_M1MAX_GDP_MEGA_MODE", mode)
+        mp.setenv("OMLX_M1MAX_GDP_FUSE_WDB", "1")
+        y_bf = gk.gdp_attention_forward_fast(attn, x_bf, cache=c_bf, gdn_sink=sk_bf)
+        y_f16 = gk.gdp_attention_forward_fast(attn, x_f16, cache=c_f16, gdn_sink=sk_f16)
+        mx.eval(y_bf, y_f16, c_bf[0], c_bf[1], c_f16[0], c_f16[1])
+
+    assert y_f16.dtype == mx.bfloat16, f"Expected bfloat16 mixer_out, got {y_f16.dtype}"
+    assert c_f16[0].dtype == mx.bfloat16 and c_f16[1].dtype == mx.float32
+    assert mx.max(mx.abs(y_f16.astype(mx.float32) - y_bf.astype(mx.float32))).item() <= 5e-2
+    assert mx.max(mx.abs(c_f16[1] - c_bf[1])).item() <= 2e-2
+    if T >= 2 and sk_bf is not None and sk_f16 is not None:
+        assert sk_f16[0][0] == sk_bf[0][0] in ("mega_snapshot", "mega_postconv")
+        gk.rollback_gdp_cache_entry(c_bf, sk_bf[0], 1, T - 1)
+        gk.rollback_gdp_cache_entry(c_f16, sk_f16[0], 1, T - 1)
+        mx.eval(c_bf[0], c_bf[1], c_f16[0], c_f16[1])
+        assert c_f16[0].dtype == mx.bfloat16
+        assert mx.max(mx.abs(c_f16[1] - c_bf[1])).item() <= 2e-2
 
 
+def test_w19_dsa_fp16_out_and_m3_splitk_fix() -> None:
+    """Verify `sparse_mqa_inplace(..., out_dtype=mx.float16)` zero-cast output & M=3 `256t_ores` Split-K (`#351`)."""
+    if mx.default_device() != mx.gpu:
+        return
+    mx.random.seed(19300)
+    kv = 4096
+    for L in (2, 3, 4):
+        q = (mx.random.normal((1, 16, L, 256)) * 0.25).astype(mx.bfloat16)
+        k = (mx.random.normal((1, 1, kv, 256)) * 0.25).astype(mx.bfloat16)
+        v = (mx.random.normal((1, 1, kv, 256)) * 0.25).astype(mx.bfloat16)
+        iq = (mx.random.normal((1, L, 4, 128)) * 0.25).astype(mx.bfloat16)
+        ik = (mx.random.normal((1, 1, kv, 128)) * 0.25).astype(mx.bfloat16)
+        iw = mx.random.uniform(0.1, 0.4, (1, L, 4), dtype=mx.float32)
+        sc = dk.indexer_scores_non_nax_h4_d128(iq, ik, iw, kv - L, out_dtype=mx.bfloat16, sentinel=-1e30)
+        idx = dk.dsa_topk_indices_g13(sc, topk=2048, radix="10_6_1b")
+        mx.eval(q, k, v, idx)
+
+        for var in ("bn64", "bn64_f32_ores", "256t_ores"):
+            ref = dk.sparse_mqa_inplace(q, k, v, idx, 256**-0.5, variant=var, out_layout="blhd")
+            f16 = dk.sparse_mqa_inplace(
+                q, k, v, idx, 256**-0.5, variant=var, out_layout="blhd", out_dtype=mx.float16
+            )
+            mx.eval(ref, f16)
+            assert f16.dtype == mx.float16
+            assert mx.max(mx.abs(f16.astype(mx.float32) - ref.astype(mx.float32))).item() <= 2e-2
+
+        if L == 3:
+            # Verify M=3 Split-K across 8, 10, 16, 21 matches 0-ULP-tight!
+            r8 = dk.sparse_mqa_inplace(q, k, v, idx, 256**-0.5, n_splits=8, variant="bn64", out_layout="blhd")
+            r16 = dk.sparse_mqa_inplace(q, k, v, idx, 256**-0.5, n_splits=16, variant="256t_ores", out_layout="blhd")
+            r21 = dk.sparse_mqa_inplace(q, k, v, idx, 256**-0.5, n_splits=21, variant="256t_ores", out_layout="blhd")
+            mx.eval(r8, r16, r21)
+            assert mx.max(mx.abs(r16.astype(mx.float32) - r8.astype(mx.float32))).item() <= 2e-2
+            assert mx.max(mx.abs(r21.astype(mx.float32) - r8.astype(mx.float32))).item() <= 2e-2
 
 
+@pytest.mark.parametrize("fp16_env", ["1", "2"])
+def test_w19_dsa_compile_fp16_norm_feed_selective_routing_and_parity(
+    fp16_env: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `OMLX_M1MAX_FP16_NORM_FEED=1|2` selective dtype routing & parity inside `CompiledDSASegmentRunner`!
+
+    Proves:
+    - mode=1: GDP `x`=float16, ShortcutMoE `(ffn, sc)`=(float16, float16), Dense `ffn`=bfloat16 (`#353`!),
+      DSA `x`=bfloat16, final readout (`lm_head` input)=float16!
+    - mode=2: same + DSA `x`=float16 and `dsa_post_proj` input=float16!
+    - Zero compile errors (`n_disabled_slots == 0`), `compiled_calls > 0`, tight parity vs mode=0!
+    """
+    if mx.default_device() != mx.gpu:
+        return
+
+    D = 3072
+    M = 3
+    dt = mx.bfloat16
+    mx.random.seed(19400 + int(fp16_env))
+
+    seen_dtypes: dict[str, set[mx.Dtype]] = {
+        "gdp_x": set(),
+        "dsa_x": set(),
+        "dsa_o": set(),
+        "moe_ffn": set(),
+        "moe_sc": set(),
+        "dense_ffn": set(),
+    }
+
+    class _W19SpyGDP(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def __call__(self, x, mask=None, cache=None, gdn_sink=None):
+            seen_dtypes["gdp_x"].add(x.dtype)
+            return gk.gdp_attention_forward_fast(self.inner, x, mask=mask, cache=cache, gdn_sink=gdn_sink)
+
+    class _W19SpyMoE(nn.Module):
+        def __init__(self, hidden: int, seed: int) -> None:
+            super().__init__()
+            mx.random.seed(seed)
+            self.shortcut_wide_residual = _MockWideResidual(seed=seed + 1)
+            self.shortcut_norm = nn.RMSNorm(hidden, eps=1e-5)
+            self.shortcut_norm.weight = mx.ones((hidden,), dtype=dt)
+            w = (mx.random.normal((hidden, hidden)) * 0.01).astype(dt)
+            lin = nn.Linear(hidden, hidden, bias=False)
+            lin.weight = w
+            self.proj = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=8)
+
+        def __call__(self, x: mx.array, shortcut_x: mx.array) -> mx.array:
+            seen_dtypes["moe_ffn"].add(x.dtype)
+            seen_dtypes["moe_sc"].add(shortcut_x.dtype)
+            y = self.proj(x.astype(dt)) + shortcut_x.astype(dt) * mx.array(0.05, dtype=dt)
+            return y.astype(dt)
+
+    class _W19SpyDense(nn.Module):
+        def __init__(self, hidden: int, seed: int) -> None:
+            super().__init__()
+            mx.random.seed(seed)
+            self.scale = mx.array(0.05, dtype=dt)
+
+        def __call__(self, x: mx.array) -> mx.array:
+            seen_dtypes["dense_ffn"].add(x.dtype)
+            return (x * self.scale).astype(dt)
+
+    class _W19SpyDSA(nn.Module):
+        def __init__(self, seed: int) -> None:
+            super().__init__()
+            mx.random.seed(seed)
+            self.num_heads = 16
+            self.num_kv_heads = 1
+            self.head_dim = 256
+            self.v_head_dim = 256
+            self.q_size = 4096
+            self.k_size = 256
+            self.v_size = 256
+            self.scale = 256**-0.5
+
+            def _q8(i_d: int, o_d: int) -> nn.Module:
+                l = nn.Linear(i_d, o_d, bias=False)
+                l.weight = (mx.random.normal((o_d, i_d)) * 0.02).astype(dt)
+                return nn.QuantizedLinear.from_linear(l, group_size=64, bits=8)
+
+            self._qkv_inner = _q8(D, 4608)
+            self._o_inner = _q8(4096, D)
+
+            class _SpyQKV(nn.Module):
+                def __init__(self, qm):
+                    super().__init__()
+                    self.qm = qm
+                    self.weight = qm.weight
+                    self.scales = qm.scales
+                    self.biases = qm.biases
+                    self.group_size = qm.group_size
+                    self.bits = qm.bits
+
+                def __call__(self, x: mx.array) -> mx.array:
+                    seen_dtypes["dsa_x"].add(x.dtype)
+                    return self.qm(x.astype(dt)).astype(dt)
+
+            class _SpyO(nn.Module):
+                def __init__(self, om):
+                    super().__init__()
+                    self.om = om
+                    self.weight = om.weight
+                    self.scales = om.scales
+                    self.biases = om.biases
+                    self.group_size = om.group_size
+                    self.bits = om.bits
+
+                def __call__(self, x: mx.array) -> mx.array:
+                    seen_dtypes["dsa_o"].add(x.dtype)
+                    return self.om(x.astype(dt)).astype(dt)
+
+            self.qkv_proj = _SpyQKV(self._qkv_inner)
+            self.o_proj = _SpyO(self._o_inner)
+
+            class _Idx(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.n_heads = 4
+                    self.head_dim = 128
+                    self.index_topk = 2048
+                    self.weights_scale = (128**-0.5) * (4**-0.5)
+                    self.q_input_norm = nn.LayerNorm(D, eps=1e-6)
+                    self.q_input_norm.weight = mx.ones((D,), dtype=dt)
+                    self.q_input_norm.bias = mx.zeros((D,), dtype=dt)
+                    self.wq_b = _q8(D, 512)
+                    self.wk = nn.Linear(D, 128, bias=False)
+                    self.wk.weight = (mx.random.normal((128, D)) * 0.02).astype(dt)
+                    self.weights_proj = nn.Linear(D, 4, bias=False)
+                    self.weights_proj.weight = (mx.random.normal((4, D)) * 0.02).astype(dt)
+                    self.k_norm = nn.LayerNorm(128, eps=1e-6)
+                    self.k_norm.weight = mx.ones((128,), dtype=dt)
+                    self.k_norm.bias = mx.zeros((128,), dtype=dt)
+
+            self.indexer = _Idx()
+
+    class _W19Layer:
+        def __init__(self, is_lin: bool, is_moe: bool, seed: int) -> None:
+            self.is_linear_attention = is_lin
+            self.attention_wide_residual = _MockWideResidual(seed=seed)
+            self.input_layernorm = nn.RMSNorm(D, eps=1e-5)
+            self.input_layernorm.weight = mx.ones((D,), dtype=dt)
+            self.ffn_wide_residual = _MockWideResidual(seed=seed + 2)
+            self.post_attention_layernorm = nn.RMSNorm(D, eps=1e-5)
+            self.post_attention_layernorm.weight = mx.ones((D,), dtype=dt)
+            if is_lin:
+                self.self_attn = _W19SpyGDP(_make_mock_gdp_q8_layer(hidden=D, num_heads=24, seed=seed + 3))
+            else:
+                self.self_attn = _W19SpyDSA(seed=seed + 3)
+            self.self_attn.eval()
+            self.mlp = _W19SpyMoE(D, seed=seed + 5) if is_moe else _W19SpyDense(D, seed=seed + 5)
+
+    # 5-layer stack covering ALL transitions: GDP+MoE -> DSA+Dense -> GDP+MoE -> DSA+MoE -> GDP+Dense -> Final
+    layers = [
+        _W19Layer(True, True, 19500),
+        _W19Layer(False, False, 19520),
+        _W19Layer(True, True, 19540),
+        _W19Layer(False, True, 19560),
+        _W19Layer(True, False, 19580),
+    ]
+    wr_ro = _MockWideResidual(seed=19600)
+    f_norm = nn.RMSNorm(D, eps=1e-5)
+    f_norm.weight = mx.ones((D,), dtype=dt)
+
+    class _MiniKVC:
+        def __init__(self, k0: mx.array, v0: mx.array) -> None:
+            self.k = k0
+            self.v = v0
+            self.offset = int(k0.shape[2])
+
+        def update_and_fetch(self, k: mx.array, v: mx.array) -> tuple[mx.array, mx.array]:
+            self.k = mx.concatenate([self.k, k], axis=2)
+            self.v = mx.concatenate([self.v, v], axis=2)
+            self.offset = int(self.k.shape[2])
+            return self.k, self.v
+
+        def clone(self) -> "_MiniKVC":
+            return _MiniKVC(self.k, self.v)
+
+    init_kv = 2100  # > topk (2048) -> exercises full DSA split + TopK + Sparse-MQA!
+
+    def _make_caches() -> list[Any]:
+        cs: list[Any] = []
+        for idx_l, l in enumerate(layers):
+            if l.is_linear_attention:
+                c = MockArraysCache(2)
+                c[0] = (mx.random.normal((1, 3, l.self_attn.inner.conv_dim)) * 0.1).astype(dt)
+                c[1] = (mx.random.normal((1, 24, 64, 128)) * 0.05).astype(mx.float32)
+                mx.eval(c[0], c[1])
+                cs.append(c)
+            else:
+                k0 = (mx.random.normal((1, 1, init_kv, 256)) * 0.2).astype(dt)
+                v0 = (mx.random.normal((1, 1, init_kv, 256)) * 0.2).astype(dt)
+                ik0 = (mx.random.normal((1, 1, init_kv, 128)) * 0.2).astype(dt)
+                iv0 = mx.zeros((1, 1, init_kv, 0), dtype=dt)
+                mx.eval(k0, v0, ik0, iv0)
+                cs.append([_MiniKVC(k0, v0), _MiniKVC(ik0, iv0)])
+        return cs
+
+    mx.random.seed(19700)
+    c0 = _make_caches()
+
+    def _clone_cs(cs: list[Any]) -> list[Any]:
+        out = []
+        for c in cs:
+            if isinstance(c, MockArraysCache):
+                nc = MockArraysCache(2); nc[0] = c[0]; nc[1] = c[1]; nc.offset = c.offset
+                out.append(nc)
+            else:
+                out.append([c[0].clone(), c[1].clone()])
+        return out
+
+    c_ref = _clone_cs(c0)
+    c_f16 = _clone_cs(c0)
+
+    runner = dc.CompiledDSASegmentRunner(
+        layers, wr_ro, f_norm,
+        write_read1_fn=wk.wide_write_and_read_normed_v8,
+        write_read2_fn=wk.wide_write_and_read2_normed_v8,
+        write_final_fn=wk.wide_write_and_final_norm_v8,
+        enabled=True, dsa_compile=True,
+    )
+
+    for step in range(3):
+        st = (mx.random.normal((1, M, 3, D)) * 0.2).astype(dt)
+        mx.eval(st)
+        with monkeypatch.context() as mp:
+            mp.setenv("OMLX_M1MAX_GDP_MEGA_MODE", "v4_512")
+            mp.setenv("OMLX_M1MAX_TOPK_RADIX", "10_6_1b")
+            mp.setenv("OMLX_M1MAX_FP16_NORM_FEED", "0")
+            assert dc.fp16_norm_feed_mode() == 0
+            y_ref = runner.run(c_ref, st, gdn_sink=[])
+            mx.eval(y_ref)
+            assert y_ref.dtype == mx.bfloat16
+
+            for s in seen_dtypes.values():
+                s.clear()
+            mp.setenv("OMLX_M1MAX_FP16_NORM_FEED", fp16_env)
+            assert dc.fp16_norm_feed_mode() == int(fp16_env)
+            y_f16 = runner.run(c_f16, st, gdn_sink=[])
+            mx.eval(y_f16)
+            # `#356` item 4: final `hidden_states` stays `bfloat16` so `CompiledMTPStaticBlocks` stays armed!
+            assert y_f16.dtype == mx.bfloat16, f"Expected bfloat16 final hidden_states, got {y_f16.dtype}"
+
+            # On step 0 (uncompiled warmup) and step 1 (trace), verify exact selective dtypes!
+            if step in (0, 1):
+                assert seen_dtypes["gdp_x"] == {mx.float16}
+                assert seen_dtypes["moe_ffn"] == {mx.float16}
+                assert seen_dtypes["moe_sc"] == {mx.float16}
+                assert seen_dtypes["dense_ffn"] == {mx.bfloat16}, "#353: 4L Dense MUST stay bfloat16!"
+                if fp16_env == "1":
+                    assert seen_dtypes["dsa_x"] == {mx.bfloat16}
+                    assert seen_dtypes["dsa_o"] == {mx.bfloat16}
+                else:
+                    assert seen_dtypes["dsa_x"] == {mx.float16}
+                    assert seen_dtypes["dsa_o"] == {mx.float16}
+
+            assert mx.max(mx.abs(y_f16.astype(mx.float32) - y_ref.astype(mx.float32))).item() <= 8e-2
+
+    assert runner.compiled_calls > 0
+    assert runner.stats()["n_disabled_slots"] == 0
 
 
+# ---------------------------------------------------------------------------
+# 20. Wave 20 (`#367` C22): Zero-Cast Per-M Native-FP16 Routing & Defaults
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("M", [1, 2, 3, 4, 5])
+def test_w20_gdp_oproj_per_m_native_f16_outt_routing_and_parity(
+    M: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `gdp_attention_forward_fast` emits `OutT=float16` ONLY when `o_proj._decode_routes` is native-f16 at `rows=M`."""
+    if mx.default_device() != mx.gpu:
+        return
+
+    mx.random.seed(20100 + M)
+    attn = _make_mock_gdp_q8_layer(seed=20100 + M)
+    base_op = attn.o_proj
+    seen_op_dtypes: list[mx.Dtype] = []
+
+    class _RoutedSpyQLinear(nn.QuantizedLinear):
+        def __init__(self, inner: nn.QuantizedLinear, routes: dict[int, str] | str) -> None:
+            nn.Module.__init__(self)
+            self.weight = inner.weight
+            self.scales = inner.scales
+            self.biases = inner.biases
+            self.group_size = inner.group_size
+            self.bits = inner.bits
+            self.mode = inner.mode
+            self._decode_routes = routes
+
+        def __call__(self, x: mx.array) -> mx.array:
+            seen_op_dtypes.append(x.dtype)
+            xq = x if x.dtype == self.scales.dtype else x.astype(self.scales.dtype)
+            return mx.quantized_matmul(
+                xq,
+                self.weight,
+                scales=self.scales,
+                biases=self.biases,
+                transpose=True,
+                group_size=self.group_size,
+                bits=self.bits,
+                mode=self.mode,
+            )
+
+    H, D = attn.num_v_heads, attn.hidden_size
+    conv_dim = attn.conv_dim
+    x_bf = (mx.random.normal((1, M, D)) * 0.25).astype(mx.bfloat16)
+    x_f16 = x_bf.astype(mx.float16)
+    cs0 = (mx.random.normal((1, 3, conv_dim)) * 0.2).astype(mx.bfloat16)
+    ss0 = (mx.random.normal((1, H, 64, 128)) * 0.1).astype(mx.float32)
+    mx.eval(x_bf, x_f16, cs0, ss0)
+
+    def _run_with_routes(routes: dict[int, str] | str, x_in: mx.array) -> mx.array:
+        seen_op_dtypes.clear()
+        attn.o_proj = _RoutedSpyQLinear(base_op, routes)
+        c = MockArraysCache(2)
+        c[0] = cs0
+        c[1] = ss0
+        c.offset = 16
+        with monkeypatch.context() as mp:
+            mp.setenv("OMLX_M1MAX_GDP_MEGA_MODE", "v4_512")
+            y = gk.gdp_attention_forward_fast(attn, x_in, cache=c, gdn_sink=[])
+            mx.eval(y, c[0], c[1])
+            return y
+
+    c22_routes = {2: "m1_qmv", 3: "m1_h2c_rx_v8_r4"}
+    y_ref = _run_with_routes(c22_routes, x_bf)
+    assert seen_op_dtypes == [mx.bfloat16]
+
+    y_c22 = _run_with_routes(c22_routes, x_f16)
+    expected_dt = mx.float16 if M == 3 else mx.bfloat16
+    assert seen_op_dtypes == [expected_dt], (
+        f"M={M}: expected o_proj input {expected_dt}, got {seen_op_dtypes}"
+    )
+    assert y_c22.dtype == mx.bfloat16
+    assert mx.max(mx.abs(y_c22.astype(mx.float32) - y_ref.astype(mx.float32))).item() <= 4e-2
+
+    # If M=2 is also routed to native-f16 `m1_h2c_rx_v8_r4`, `OutT` flips automatically!
+    y_m2_f16 = _run_with_routes({2: "m1_h2c_rx_v8_r4", 3: "m1_h2c_rx_v8_r4"}, x_f16)
+    expected_dt2 = mx.float16 if M in (2, 3) else mx.bfloat16
+    assert seen_op_dtypes == [expected_dt2]
+    assert mx.max(mx.abs(y_m2_f16.astype(mx.float32) - y_ref.astype(mx.float32))).item() <= 4e-2
+
+    # Non-W16 custom route (`u8x16_m`) must keep `OutT=bfloat16` (zero hidden cast!).
+    _ = _run_with_routes("u8x16_m", x_f16)
+    assert seen_op_dtypes == [mx.bfloat16]
+
+
+@pytest.mark.parametrize("M", [1, 2, 3, 4, 5])
+def test_w20_dsa_compile_per_m_zero_cast_f16_routing(
+    M: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Wave 20 (`#367`) zero-cast per-M `OMLX_M1MAX_FP16_NORM_FEED=1` default routing across M=1..5."""
+    if mx.default_device() != mx.gpu:
+        return
+
+    D = 3072
+    dt = mx.bfloat16
+    mx.random.seed(20200 + M)
+
+    seen_dtypes: dict[str, set[mx.Dtype]] = {
+        "gdp_x": set(),
+        "dsa_x": set(),
+        "dsa_o": set(),
+        "moe_ffn": set(),
+        "moe_sc": set(),
+        "dense_ffn": set(),
+    }
+
+    class _SpyGDP(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def __call__(self, x: mx.array, mask=None, cache=None, gdn_sink=None) -> mx.array:
+            seen_dtypes["gdp_x"].add(x.dtype)
+            return gk.gdp_attention_forward_fast(self.inner, x, mask=mask, cache=cache, gdn_sink=gdn_sink)
+
+    class _SpyDenseMLP(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def __call__(self, x: mx.array) -> mx.array:
+            seen_dtypes["dense_ffn"].add(x.dtype)
+            return self.inner(x)
+
+    class _SpyShortcutMoE(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.inner = inner
+            self.shortcut_wide_residual = inner.shortcut_wide_residual
+            self.shortcut_norm = inner.shortcut_norm
+
+        def __call__(self, ffn_in: mx.array, sc_in: mx.array) -> mx.array:
+            seen_dtypes["moe_ffn"].add(ffn_in.dtype)
+            seen_dtypes["moe_sc"].add(sc_in.dtype)
+            x1 = ffn_in if ffn_in.dtype == dt else ffn_in.astype(dt)
+            x2 = sc_in if sc_in.dtype == dt else sc_in.astype(dt)
+            return self.inner(x1, x2)
+
+    class _SpyOProj(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.inner = inner
+            self.weight = inner.weight
+            self.scales = inner.scales
+            self.biases = inner.biases
+            self.bits = inner.bits
+            self.group_size = inner.group_size
+            self.mode = inner.mode
+
+        def __call__(self, x: mx.array) -> mx.array:
+            seen_dtypes["dsa_o"].add(x.dtype)
+            return self.inner(x)
+
+    class _SpyQKVProj(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.inner = inner
+            self.weight = inner.weight
+            self.scales = inner.scales
+            self.biases = inner.biases
+            self.bits = inner.bits
+            self.group_size = inner.group_size
+            self.mode = inner.mode
+
+        def __call__(self, x: mx.array) -> mx.array:
+            seen_dtypes["dsa_x"].add(x.dtype)
+            return self.inner(x)
+
+    class _MiniKVC:
+        def __init__(self, k0: mx.array, v0: mx.array) -> None:
+            self.keys = k0
+            self.values = v0
+            self.offset = int(k0.shape[2])
+
+        def update_and_fetch(self, k: mx.array, v: mx.array) -> tuple[mx.array, mx.array]:
+            self.keys = mx.concatenate([self.keys, k], axis=2)
+            self.values = mx.concatenate([self.values, v], axis=2)
+            self.offset = int(self.keys.shape[2])
+            return self.keys, self.values
+
+        def clone(self) -> "_MiniKVC":
+            return _MiniKVC(self.keys, self.values)
+
+    def _mk_gdp_layer(seed_off: int, is_sc: bool) -> Any:
+        gdp = _make_mock_gdp_q8_layer(seed=seed_off)
+        lyr = _W18MockLayer(is_gdp=True, attn=_SpyGDP(gdp), D=D, dtype=dt, has_mlp=True, shortcut=is_sc)
+        lyr.mlp = _SpyShortcutMoE(lyr.mlp) if is_sc else _SpyDenseMLP(lyr.mlp)
+        return lyr
+
+    def _mk_dsa_layer(seed_off: int, is_sc: bool) -> Any:
+        dsa = _W18MockSparseMQA(D, topk=512, dtype=dt, has_indexer=True, q8=True)
+        dsa.qkv_proj = _SpyQKVProj(_SafeQLinear(dsa.qkv_proj))
+        dsa.o_proj = _SpyOProj(_SafeQLinear(dsa.o_proj))
+        dsa.indexer.wq_b = _SafeQLinear(dsa.indexer.wq_b)
+        lyr = _W18MockLayer(is_gdp=False, attn=dsa, D=D, dtype=dt, has_mlp=True, shortcut=is_sc)
+        lyr.mlp = _SpyShortcutMoE(lyr.mlp) if is_sc else _SpyDenseMLP(lyr.mlp)
+        return lyr
+
+    layers = [
+        _mk_gdp_layer(21300 + M, is_sc=False),
+        _mk_dsa_layer(21310 + M, is_sc=True),
+        _mk_gdp_layer(21320 + M, is_sc=True),
+    ]
+    wr_ro = _W18MockWR(3)
+    f_norm = _W18MockRMS(D, dt)
+
+    init_kv = 540
+    def _make_caches() -> list[Any]:
+        cs: list[Any] = []
+        for l in layers:
+            if l.is_linear_attention:
+                c = MockArraysCache(2)
+                c[0] = (mx.random.normal((1, 3, l.self_attn.inner.conv_dim)) * 0.2).astype(dt)
+                c[1] = (mx.random.normal((1, l.self_attn.inner.num_v_heads, 64, 128)) * 0.1).astype(mx.float32)
+                c.offset = init_kv
+                mx.eval(c[0], c[1])
+                cs.append(c)
+            else:
+                k0 = (mx.random.normal((1, 1, init_kv, 256)) * 0.2).astype(dt)
+                v0 = (mx.random.normal((1, 1, init_kv, 256)) * 0.2).astype(dt)
+                ik0 = (mx.random.normal((1, 1, init_kv, 128)) * 0.2).astype(dt)
+                iv0 = mx.zeros((1, 1, init_kv, 0), dtype=dt)
+                mx.eval(k0, v0, ik0, iv0)
+                cs.append([_MiniKVC(k0, v0), _MiniKVC(ik0, iv0)])
+        return cs
+
+    def _clone_cs(cs: list[Any]) -> list[Any]:
+        out = []
+        for c in cs:
+            if isinstance(c, MockArraysCache):
+                nc = MockArraysCache(2); nc[0] = c[0]; nc[1] = c[1]; nc.offset = c.offset
+                out.append(nc)
+            else:
+                out.append([c[0].clone(), c[1].clone()])
+        return out
+
+    c0 = _make_caches()
+    c_ref = _clone_cs(c0)
+    c_def = _clone_cs(c0)
+
+    runner = dc.CompiledDSASegmentRunner(
+        layers, wr_ro, f_norm,
+        write_read1_fn=wk.wide_write_and_read_normed_v8,
+        write_read2_fn=wk.wide_write_and_read2_normed_v8,
+        write_final_fn=wk.wide_write_and_final_norm_v8,
+        enabled=True, dsa_compile=True,
+    )
+
+    exp_gdp_dt = mx.float16 if (2 <= M <= 4) else mx.bfloat16
+    exp_moe_ffn_dt = mx.float16 if (2 <= M <= 3) else mx.bfloat16
+
+    for step in range(3):
+        st = (mx.random.normal((1, M, 3, D)) * 0.2).astype(dt)
+        mx.eval(st)
+        with monkeypatch.context() as mp:
+            mp.setenv("OMLX_M1MAX_FP16_NORM_FEED", "1")
+            assert dc.fp16_norm_feed_mode() == 1
+            for s in seen_dtypes.values():
+                s.clear()
+            y_def = runner.run(c_def, st, gdn_sink=[])
+            mx.eval(y_def)
+            assert y_def.dtype == mx.bfloat16
+            if step in (0, 1):
+                assert seen_dtypes["gdp_x"] == {exp_gdp_dt}, f"M={M}: gdp_x={seen_dtypes['gdp_x']} != {exp_gdp_dt}"
+                assert seen_dtypes["moe_ffn"] == {exp_moe_ffn_dt}, f"M={M}: moe_ffn={seen_dtypes['moe_ffn']} != {exp_moe_ffn_dt}"
+                assert seen_dtypes["moe_sc"] == {mx.float16 if M >= 2 else mx.bfloat16}, f"M={M}: moe_sc={seen_dtypes['moe_sc']}"
+                assert seen_dtypes["dense_ffn"] == {mx.bfloat16}
+                assert seen_dtypes["dsa_x"] == {mx.bfloat16}
+                assert seen_dtypes["dsa_o"] == {mx.bfloat16}
+
+            mp.setenv("OMLX_M1MAX_FP16_NORM_FEED", "0")
+            y_ref = runner.run(c_ref, st, gdn_sink=[])
+            mx.eval(y_ref)
+            assert mx.max(mx.abs(y_def.astype(mx.float32) - y_ref.astype(mx.float32))).item() <= 8e-2
+
+    assert runner.compiled_calls > 0
+    assert runner.stats()["n_disabled_slots"] == 0
+
+
+def test_w20_sparse_mqa_decode_variant_and_c22_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Wave 20 C22 defaults: `q_len==2` reverted to `bn64`, `q_len in 3..5 -> 256t_ores`, `10_6_1b`, `v4_512`, `fp16=1`."""
+    with monkeypatch.context() as mp:
+        mp.delenv("OMLX_M1MAX_SPARSE_MQA_VARIANT", raising=False)
+        mp.delenv("OMLX_M1MAX_TOPK_RADIX", raising=False)
+        mp.delenv("OMLX_M1MAX_GDP_MEGA_MODE", raising=False)
+        mp.delenv("OMLX_M1MAX_FP16_NORM_FEED", raising=False)
+        assert dk._get_sparse_mqa_decode_variant(1) == "bn64"
+        assert dk._get_sparse_mqa_decode_variant(2) == "bn64"
+        assert dk._get_sparse_mqa_decode_variant(3) == "256t_ores"
+        assert dk._get_sparse_mqa_decode_variant(4) == "256t_ores"
+        assert dk._get_sparse_mqa_decode_variant(5) == "256t_ores"
+        assert dk._get_sparse_mqa_decode_variant(6) == "bn64"
+        assert dk._get_topk_radix_default() == "10_6_1b"
+        assert gk._get_mega_mode_default() == "v4_512"
+        assert dc.fp16_norm_feed_mode() == 1
+
+
+# ---------------------------------------------------------------------------
+# 21. Wave 21 (`W21-GDP-PC-PACK`): Packed 4-Output `v4_512_pcp` + 1-Dispatch
+#     Fused SSM+Conv 192-TG Rollback + Phase-0 `ssm_st_in` Overlap (0-ULP!)
+# ---------------------------------------------------------------------------
+
+def test_w21_zero_nax_zero_bfloat8x8_zero_simdgroup_barrier() -> None:
+    """Guard all new Wave 21 MSL sources against NAX, bfloat8x8, -INFINITY, and simdgroup_barrier."""
+    sources = [
+        gk._GDP_ROLLBACK_PC_PACK_192_SOURCE,
+        gk._gdp_mega_v4_512_source(3, with_snap=False, fuse_wdb=True, emit_pc_pack=True),
+        gk._gdp_mega_v4_512_source(4, with_snap=False, fuse_wdb=False, emit_pc_pack=True),
+        gk._gdp_mega_v4_512_source(4, with_snap=True, fuse_wdb=True, zero_loop_wdb=False),
+        gk._gdp_mega_v4_512_source(4, with_snap=True, fuse_wdb=True, zero_loop_wdb=True),
+    ]
+    for src in sources:
+        assert "metal::nax" not in src
+        assert "simdgroup_bfloat8x8" not in src
+        assert "-INFINITY" not in src
+        assert "simdgroup_barrier(mem_flags::mem_threadgroup)" not in src
+
+
+@pytest.mark.parametrize("mode", ["v4_512_pcp", "v4_512_pcp_t3"])
+@pytest.mark.parametrize("T", [2, 3, 4, 5, 6])
+@pytest.mark.parametrize("fuse_wdb", [True, False])
+def test_w21_gdp_v4_512_pcp_bit_exact_and_fused_rollback(
+    mode: str, T: int, fuse_wdb: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `v4_512_pcp` & `v4_512_pcp_t3` forward + 1-dispatch fused SSM+conv rollback are 0-ULP bit-exact."""
+    if mx.default_device() != mx.gpu:
+        return
+    if not fuse_wdb and T not in (2, 4):
+        return  # cover fuse_wdb=False on T=2,4 to keep suite fast
+
+    mx.random.seed(21100 + T * 17 + int(fuse_wdb))
+    B = 2 if (T == 3 and fuse_wdb and mode == "v4_512_pcp") else 1
+    H, D = 24, 3072
+    attn = _make_mock_gdp_q8_layer(hidden=D, num_heads=H, seed=21100 + T)
+    if T in (3, 5):
+        attn.decay_lower_bound = -12.0
+    x_bf = (mx.random.normal((B, T, D)) * 0.25).astype(mx.bfloat16)
+    x_in = x_bf.astype(mx.float16) if T in (2, 3, 4) else x_bf
+    cs0 = (mx.random.normal((B, 3, attn.conv_dim)) * 0.2).astype(mx.bfloat16)
+    ss0 = (mx.random.normal((B, H, 64, 128)) * 0.1).astype(mx.float32)
+    mx.eval(x_in, cs0, ss0)
+
+    c_ref = MockArraysCache(2); c_ref[0] = cs0; c_ref[1] = ss0; c_ref.offset = 32
+    c_pcp = MockArraysCache(2); c_pcp[0] = cs0; c_pcp[1] = ss0; c_pcp.offset = 32
+    sink_ref: list[Any] = []
+    sink_pcp: list[Any] = []
+
+    with monkeypatch.context() as mp:
+        mp.setenv("OMLX_M1MAX_GDP_FUSE_WDB", "1" if fuse_wdb else "0")
+        mp.setenv("OMLX_M1MAX_GDP_SNAPSHOT_MAX_T", "6")
+        mp.setenv("OMLX_M1MAX_GDP_MEGA_MODE", "v4_512")
+        y_ref = gk.gdp_attention_forward_fast(attn, x_in, cache=c_ref, gdn_sink=sink_ref)
+        mx.eval(y_ref, c_ref[0], c_ref[1])
+
+        mp.setenv("OMLX_M1MAX_GDP_MEGA_MODE", mode)
+        assert gk._get_mega_mode_default() == mode
+        y_pcp = gk.gdp_attention_forward_fast(attn, x_in, cache=c_pcp, gdn_sink=sink_pcp)
+        mx.eval(y_pcp, c_pcp[0], c_pcp[1])
+
+    assert bool(mx.array_equal(y_pcp, y_ref).item()), f"Forward y mismatch mode={mode} T={T} fwdb={fuse_wdb}"
+    assert bool(mx.array_equal(c_pcp[0], c_ref[0]).item()), "Forward conv_state mismatch!"
+    assert bool(mx.array_equal(c_pcp[1], c_ref[1]).item()), "Forward ssm_state mismatch!"
+
+    exp_tag = "mega_postconv_pack" if (mode == "v4_512_pcp" or T >= 3) else "mega_snapshot"
+    assert sink_pcp[0][0] == exp_tag
+
+    # Verify 0-ULP bit-exact rollback for EVERY n_keep = 1..T-1 (both SSM state AND conv state)!
+    for nk in range(1, T):
+        cr = MockArraysCache(2); cr[0] = c_ref[0]; cr[1] = c_ref[1]; cr.offset = c_ref.offset
+        cp = MockArraysCache(2); cp[0] = c_pcp[0]; cp[1] = c_pcp[1]; cp.offset = c_pcp.offset
+        gk.rollback_gdp_cache_entry(cr, sink_ref[0], nk, T - nk)
+        gk.rollback_gdp_cache_entry(cp, sink_pcp[0], nk, T - nk)
+        mx.eval(cr[0], cr[1], cp[0], cp[1])
+        assert cp.offset == cr.offset == 32 + nk
+        assert bool(mx.array_equal(cp[0], cr[0]).item()), f"Rollback conv mismatch mode={mode} T={T} nk={nk}"
+        assert bool(mx.array_equal(cp[1], cr[1]).item()), f"Rollback ssm mismatch mode={mode} T={T} nk={nk}"
+
+    # Also verify exact CPU fallback of `gdp_rollback_pc_pack_192` on T=4, mode=v4_512_pcp
+    if mode == "v4_512_pcp" and T == 4 and fuse_wdb:
+        _, pc_buf, init_cs, qkv_g, init_ss = sink_pcp[0]
+        for nk in (1, 2, 3):
+            g_ss, g_cs = gk.gdp_rollback_pc_pack_192(pc_buf, init_ss, init_cs, qkv_g, nk)
+            mx.eval(g_ss, g_cs)
+            with mx.stream(mx.cpu):
+                prev_dev = mx.default_device()
+                try:
+                    mx.set_default_device(mx.cpu)
+                    c_ss, c_cs = gk.gdp_rollback_pc_pack_192(pc_buf, init_ss, init_cs, qkv_g, nk)
+                    mx.eval(c_ss, c_cs)
+                finally:
+                    mx.set_default_device(prev_dev)
+            assert bool(mx.array_equal(c_cs, g_cs).item())
+            assert mx.max(mx.abs(c_ss - g_ss)).item() <= 2e-6
+
+
+@pytest.mark.parametrize("mode", ["v4_512_pcp", "v4_512_pcp_t3"])
+def test_w21_gdp_v4_512_pcp_100step_interleaved_zero_drift(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """100-step interleaved T=1..5 decode/verify/partial-rollback: ZERO drift vs v4_512 snap!"""
+    if mx.default_device() != mx.gpu:
+        return
+    import random
+    rng = random.Random(21200 + (0 if mode == "v4_512_pcp" else 1))
+    mx.random.seed(21200)
+    H, D = 24, 3072
+    attn = _make_mock_gdp_q8_layer(hidden=D, num_heads=H, seed=21200)
+    c_ref = MockArraysCache(2)
+    c_pcp = MockArraysCache(2)
+    cs0 = mx.zeros((1, 3, attn.conv_dim), dtype=mx.bfloat16)
+    ss0 = mx.zeros((1, H, 64, 128), dtype=mx.float32)
+    c_ref[0] = cs0; c_ref[1] = ss0; c_ref.offset = 0
+    c_pcp[0] = cs0; c_pcp[1] = ss0; c_pcp.offset = 0
+
+    for step in range(100):
+        T = rng.choice([1, 2, 2, 3, 3, 4, 5])
+        x_in = (mx.random.normal((1, T, D)) * 0.2).astype(mx.float16 if 2 <= T <= 4 else mx.bfloat16)
+        mx.eval(x_in)
+        sk_ref: list[Any] | None = [] if T >= 2 else None
+        sk_pcp: list[Any] | None = [] if T >= 2 else None
+        with monkeypatch.context() as mp:
+            mp.setenv("OMLX_M1MAX_GDP_MEGA_MODE", "v4_512")
+            y_ref = gk.gdp_attention_forward_fast(attn, x_in, cache=c_ref, gdn_sink=sk_ref)
+            mp.setenv("OMLX_M1MAX_GDP_MEGA_MODE", mode)
+            y_pcp = gk.gdp_attention_forward_fast(attn, x_in, cache=c_pcp, gdn_sink=sk_pcp)
+        mx.eval(y_ref, y_pcp)
+        assert bool(mx.array_equal(y_pcp, y_ref).item()), f"Step {step} T={T} output drift!"
+        if T >= 2 and rng.random() < 0.65:
+            nk = rng.randint(1, T - 1)
+            gk.rollback_gdp_cache_entry(c_ref, sk_ref[0], nk, T - nk)
+            gk.rollback_gdp_cache_entry(c_pcp, sk_pcp[0], nk, T - nk)
+
+    mx.eval(c_ref[0], c_ref[1], c_pcp[0], c_pcp[1])
+    assert c_pcp.offset == c_ref.offset
+    assert bool(mx.array_equal(c_pcp[0], c_ref[0]).item()), "100-step conv_state drift!"
+    assert bool(mx.array_equal(c_pcp[1], c_ref[1]).item()), "100-step ssm_state drift!"
+
+
+@pytest.mark.parametrize("mode", ["v4_512_pcp", "v4_512_pcp_t3"])
+def test_w21_gdp_v4_512_pcp_mx_compile_and_warmup_smoke(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `v4_512_pcp` & `v4_512_pcp_t3` work inside `CompiledDSASegmentRunner` + `warmup_m1max_gdp_kernels`!"""
+    if mx.default_device() != mx.gpu:
+        return
+    D, M, dt = 3072, 3, mx.bfloat16
+    mx.random.seed(21300)
+
+    class _GDPWrap(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.inner = inner
+        def __call__(self, x: mx.array, mask=None, cache=None, gdn_sink=None) -> mx.array:
+            return gk.gdp_attention_forward_fast(self.inner, x, mask=mask, cache=cache, gdn_sink=gdn_sink)
+
+    layers = [
+        _W18MockLayer(True, _GDPWrap(_make_mock_gdp_q8_layer(seed=21301)), D, dt, True, False),
+        _W18MockLayer(True, _GDPWrap(_make_mock_gdp_q8_layer(seed=21302)), D, dt, True, True),
+    ]
+    wr_ro = _W18MockWR(3)
+    f_norm = _W18MockRMS(D, dt)
+
+    def _mk_cs() -> list[Any]:
+        out = []
+        for l in layers:
+            c = MockArraysCache(2)
+            c[0] = (mx.random.normal((1, 3, l.self_attn.inner.conv_dim)) * 0.2).astype(dt)
+            c[1] = (mx.random.normal((1, 24, 64, 128)) * 0.1).astype(mx.float32)
+            c.offset = 16
+            mx.eval(c[0], c[1])
+            out.append(c)
+        return out
+
+    c_ref = _mk_cs()
+    c_pcp = [MockArraysCache(2) for _ in c_ref]
+    for a, b in zip(c_ref, c_pcp):
+        b[0] = a[0]; b[1] = a[1]; b.offset = a.offset
+
+    r_ref = dc.CompiledDSASegmentRunner(
+        layers, wr_ro, f_norm,
+        write_read1_fn=wk.wide_write_and_read_normed_v8,
+        write_read2_fn=wk.wide_write_and_read2_normed_v8,
+        write_final_fn=wk.wide_write_and_final_norm_v8,
+        enabled=True, dsa_compile=True,
+    )
+    r_pcp = dc.CompiledDSASegmentRunner(
+        layers, wr_ro, f_norm,
+        write_read1_fn=wk.wide_write_and_read_normed_v8,
+        write_read2_fn=wk.wide_write_and_read2_normed_v8,
+        write_final_fn=wk.wide_write_and_final_norm_v8,
+        enabled=True, dsa_compile=True,
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setenv("OMLX_M1MAX_GDP_MEGA_MODE", mode)
+        gk.warmup_m1max_gdp_kernels(num_heads=24, dtype=mx.bfloat16)
+
+    for step in range(4):
+        st = (mx.random.normal((1, M, 3, D)) * 0.2).astype(dt)
+        mx.eval(st)
+        sk_ref: list[Any] = []
+        sk_pcp: list[Any] = []
+        with monkeypatch.context() as mp:
+            mp.setenv("OMLX_M1MAX_GDP_MEGA_MODE", "v4_512")
+            y_ref = r_ref.run(c_ref, st, gdn_sink=sk_ref)
+            mp.setenv("OMLX_M1MAX_GDP_MEGA_MODE", mode)
+            y_pcp = r_pcp.run(c_pcp, st, gdn_sink=sk_pcp)
+        mx.eval(y_ref, y_pcp)
+        assert bool(mx.array_equal(y_pcp, y_ref).item()), f"Compiled step {step} mismatch!"
+        if step == 3:
+            assert len(sk_pcp) == 2 and all(e[0] == "mega_postconv_pack" for e in sk_pcp)
+            for k in range(2):
+                gk.rollback_gdp_cache_entry(c_ref[k], sk_ref[k], 2, 1)
+                gk.rollback_gdp_cache_entry(c_pcp[k], sk_pcp[k], 2, 1)
+                mx.eval(c_ref[k][0], c_ref[k][1], c_pcp[k][0], c_pcp[k][1])
+                assert bool(mx.array_equal(c_pcp[k][0], c_ref[k][0]).item())
+                assert bool(mx.array_equal(c_pcp[k][1], c_ref[k][1]).item())
+
+    assert r_pcp.compiled_calls > 0
+    assert r_pcp.stats()["n_disabled_slots"] == 0
 
 

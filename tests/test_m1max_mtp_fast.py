@@ -11,7 +11,6 @@ import base64
 import copy
 import json
 import math
-import os
 import time
 from pathlib import Path
 from typing import Any
@@ -46,8 +45,9 @@ except ImportError:
     TekkenStreamingDetokenizer = _bytes_to_unicode = None
 
 VOCAB = 262144
-_TEKKEN_ENV = os.environ.get("OMLX_TEKKEN_JSON", "").strip()
-TEKKEN_LOCAL = Path(_TEKKEN_ENV) if _TEKKEN_ENV else None
+TEKKEN_LOCAL = Path(
+    os.environ.get("OMLX_TEST_TEKKEN_JSON", "/nonexistent/tekken.json")
+)
 
 
 # ---------------------------------------------------------------------------
@@ -911,8 +911,8 @@ def test_direct_verify_on_sparse_support_batch_monte_carlo():
 
 
 def test_tekken_streaming_detokenizer_exact_and_o1():
-    if TEKKEN_LOCAL is None or not TEKKEN_LOCAL.is_file():
-        pytest.skip("Set OMLX_TEKKEN_JSON to run local tekken.json test")
+    if not TEKKEN_LOCAL.is_file():
+        pytest.skip("Local tekken.json not present")
 
     proto = TekkenStreamingDetokenizer.from_tekken_json(TEKKEN_LOCAL)
     assert proto._vocab_size == VOCAB

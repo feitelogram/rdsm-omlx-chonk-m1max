@@ -58,6 +58,8 @@ _VALID_GDP_MEGA_MODES = frozenset((
     "v4_pc",
     "v4_512",
     "v4_512_pc",
+    "v4_512_pcp",
+    "v4_512_pcp_t3",
     "v4_512_zl",
     "v4_512_zl_pc",
     "v5_48",
@@ -71,6 +73,8 @@ _MEGA_MODE_BYTES_MAP = {
     b"v4_pc": "v4_pc",
     b"v4_512": "v4_512",
     b"v4_512_pc": "v4_512_pc",
+    b"v4_512_pcp": "v4_512_pcp",
+    b"v4_512_pcp_t3": "v4_512_pcp_t3",
     b"v4_512_zl": "v4_512_zl",
     b"v4_512_zl_pc": "v4_512_zl_pc",
     b"v5_48": "v5_48",
@@ -82,7 +86,7 @@ _MEGA_MODE_BYTES_MAP = {
 
 
 def _get_mega_mode_default() -> str:
-    """Wave 16/17 (`W16/W17-GDP`) GDP mega dispatch selector (`OMLX_M1MAX_GDP_MEGA_MODE`, default `'v4'`).
+    """Wave 16/17/20 (`W16/W17-GDP`) GDP mega dispatch selector (`OMLX_M1MAX_GDP_MEGA_MODE`, default `'v4_512'`).
 
     Supported 1-dispatch modes (+0 extra ops/cyc!):
     - `'v4'`          : C18 1-dispatch 256T (8 SGs, sv[8]) loop-split v4 (+ fused T-1 FP32 snapshots).
@@ -104,6 +108,30 @@ def _get_mega_mode_default() -> str:
         return "v4_512"
     val = raw_s.strip().lower()
     return val if val in _VALID_GDP_MEGA_MODES else "v4_512"
+
+
+_W16_NATIVE_F16_ROUTES: frozenset[str] | None = None
+_W16_NATIVE_F16_PROBED: bool = False
+
+
+def _is_native_f16_trunk_route(route_name: Any) -> bool:
+    """Return True iff a `G13TrunkQ8Linear` decode route executes native `float16` with ZERO `astype` cast."""
+    global _W16_NATIVE_F16_ROUTES, _W16_NATIVE_F16_PROBED
+    if not isinstance(route_name, str) or route_name in ("stock_bf16", "stock_f32", "m1_qmv"):
+        return False
+    if not _W16_NATIVE_F16_PROBED:
+        _W16_NATIVE_F16_PROBED = True
+        try:
+            if __package__:
+                from ._m1max_q8_kernels import NATIVE_F16_TRUNK_DECODE_VARIANTS
+            else:
+                from _m1max_q8_kernels import NATIVE_F16_TRUNK_DECODE_VARIANTS
+            _W16_NATIVE_F16_ROUTES = frozenset(NATIVE_F16_TRUNK_DECODE_VARIANTS)
+        except Exception:
+            _W16_NATIVE_F16_ROUTES = None
+    if _W16_NATIVE_F16_ROUTES is not None:
+        return route_name in _W16_NATIVE_F16_ROUTES
+    return route_name.startswith("m1_")
 
 
 def _use_fuse_wdb_default() -> bool:
@@ -1495,7 +1523,7 @@ def _gdp_mega_v4_source(
     {{
         const uint D = x_in_shape[2];
         const uint D8 = D >> 3;
-        const device vec<InT, 8>* x_b8 = (const device vec<InT, 8>*)(x_in + (size_t)b * T_STEPS * D);
+        const device vec<XT, 8>* x_b8 = (const device vec<XT, 8>*)(x_in + (size_t)b * T_STEPS * D);
         const size_t w_rows[4] = {{
             (size_t)h * D,
             (size_t)(H + h * 3 + 0) * D,
@@ -1514,7 +1542,7 @@ def _gdp_mega_v4_source(
                 float4 wb = float4(float(rw[4]), float(rw[5]), float(rw[6]), float(rw[7]));
                 #pragma unroll
                 for (uint t = 0; t < T_STEPS; ++t) {{
-                    vec<InT, 8> xv = x_b8[(size_t)t * D8 + c8];
+                    vec<XT, 8> xv = x_b8[(size_t)t * D8 + c8];
                     float4 xa = float4(float(xv[0]), float(xv[1]), float(xv[2]), float(xv[3]));
                     float4 xb = float4(float(xv[4]), float(xv[5]), float(xv[6]), float(xv[7]));
                     acc[t] += dot(wa, xa) + dot(wb, xb);
@@ -1848,14 +1876,14 @@ def _gdp_mega_v4_source(
         const uint t = sg;
         const device InT* gate_h = qkv_gate + ((size_t)b * T_STEPS + t) * QG_STRIDE + CONV_DIM + h * 64;
         const device InT* nw_h   = o_norm_w + h * 64;
-        device InT* out_h = out + ((size_t)b * T_STEPS + t) * OUT_DIM + h * 64;
+        device OutT* out_h = out + ((size_t)b * T_STEPS + t) * OUT_DIM + h * 64;
         const uint i0 = lane, i1 = lane + 32;
         const float g0 = float(gate_h[i0]), g1 = float(gate_h[i1]);
         const float v0 = y_s[t][i0] * (g0 * mlx_sigmoid_f32(g0));
         const float v1 = y_s[t][i1] * (g1 * mlx_sigmoid_f32(g1));
         const float inv_rms = rsqrt(simd_sum(v0 * v0 + v1 * v1) * (1.0f / 64.0f) + params[1]);
-        out_h[i0] = InT(v0 * inv_rms * float(nw_h[i0]));
-        out_h[i1] = InT(v1 * inv_rms * float(nw_h[i1]));
+        out_h[i0] = OutT(v0 * inv_rms * float(nw_h[i0]));
+        out_h[i1] = OutT(v1 * inv_rms * float(nw_h[i1]));
     }}
 """
 
@@ -2420,6 +2448,166 @@ def gdp_rollback_postconv_192(
     return s
 
 
+_GDP_ROLLBACK_PC_PACK_192_SOURCE = """
+    // Wave 21 (`W21-GDP-PC-PACK`): 1-dispatch ZERO-BARRIER 192-TG fused SSM + conv_state rollback!
+    // Consumes ONE single packed `pc_buf [B, T_PC, H, 580] fp32` (`k[0..383] | v[384..575] | gates[576..579]`)
+    // + `ssm_st_in` + `conv_st_in` + `qkv_gate` and restores BOTH `ssm_st_out` AND `conv_st_out`
+    // in ONE Metal dispatch (0 mx.concatenate, 0 barriers, 0-ULP bit-exact across n_keep=1..5!).
+    // Grid: (128 * 8, H, B), Threadgroup: (128, 1, 1) (4 SGs, 2 dv rows/SG = 8 regs!).
+    const uint tid  = thread_position_in_threadgroup.x; // 0..127
+    const uint lane = thread_index_in_simdgroup;        // 0..31
+    const uint sg   = simdgroup_index_in_threadgroup;   // 0..3
+    const uint sub  = threadgroup_position_in_grid.x;   // 0..7
+    const uint h    = threadgroup_position_in_grid.y;   // 0..H-1
+    const uint b    = threadgroup_position_in_grid.z;   // 0..B-1
+    const uint T_PC = pc_buf_shape[1];
+    const uint nk   = uint(n_keep_arr[0]);
+
+    const uint dv0 = sub * 8u + sg * 2u;
+    const size_t st_head = ((size_t)b * H + h) * 8192u;
+    const device float4* s_in4  = (const device float4*)(ssm_st_in  + st_head);
+    device float4*       s_out4 = (device float4*)(ssm_st_out + st_head);
+
+    float4 s0 = s_in4[(dv0 + 0u) * 32u + lane];
+    float4 s1 = s_in4[(dv0 + 1u) * 32u + lane];
+
+    for (uint t = 0; t < nk; ++t) {
+        const device float* pb = pc_buf + (((size_t)b * T_PC + t) * H + h) * 580u;
+        const float g_val = pb[576u];
+        const float b0 = pb[577u];
+        const float b1 = pb[578u];
+        const float b2 = pb[579u];
+        {
+            const float4 kv = ((const device float4*)(pb + 0u))[lane];
+            float4 t0 = s0 * g_val;
+            float4 t1 = s1 * g_val;
+            float vp0 = simd_sum(dot(t0, kv));
+            float vp1 = simd_sum(dot(t1, kv));
+            s0 = fma(float4((pb[384u + dv0 + 0u] - vp0) * b0), kv, t0);
+            s1 = fma(float4((pb[384u + dv0 + 1u] - vp1) * b0), kv, t1);
+        }
+        {
+            const float4 kv = ((const device float4*)(pb + 128u))[lane];
+            float vp0 = simd_sum(dot(s0, kv));
+            float vp1 = simd_sum(dot(s1, kv));
+            s0 = fma(float4((pb[448u + dv0 + 0u] - vp0) * b1), kv, s0);
+            s1 = fma(float4((pb[448u + dv0 + 1u] - vp1) * b1), kv, s1);
+        }
+        {
+            const float4 kv = ((const device float4*)(pb + 256u))[lane];
+            float vp0 = simd_sum(dot(s0, kv));
+            float vp1 = simd_sum(dot(s1, kv));
+            s0 = fma(float4((pb[512u + dv0 + 0u] - vp0) * b2), kv, s0);
+            s1 = fma(float4((pb[512u + dv0 + 1u] - vp1) * b2), kv, s1);
+        }
+    }
+    s_out4[(dv0 + 0u) * 32u + lane] = s0;
+    s_out4[(dv0 + 1u) * 32u + lane] = s1;
+
+    // Fused zero-barrier conv_state restore (only first 33/192 TGs touch 101 KiB for H=24!):
+    const uint CONV_DIM  = conv_st_in_shape[2];
+    const uint CONV_DIM4 = CONV_DIM >> 2;
+    const uint T_QG      = qkv_gate_shape[1];
+    const uint QG_STRIDE = qkv_gate_shape[2];
+    const uint total_t   = H * 1024u;
+    const uint gtid0     = ((h << 3) + sub) * 128u + tid;
+    for (uint c4 = gtid0; c4 < CONV_DIM4; c4 += total_t) {
+        const uint c0 = c4 << 2;
+        #pragma unroll
+        for (uint s = 0; s < 3u; ++s) {
+            int src_idx = int(nk) - 3 + int(s);
+            vec<InT, 4> v;
+            if (src_idx < 0) {
+                v = *(const device vec<InT, 4>*)(conv_st_in + ((size_t)b * 3u + uint(src_idx + 3)) * CONV_DIM + c0);
+            } else {
+                v = *(const device vec<InT, 4>*)(qkv_gate + ((size_t)b * T_QG + uint(src_idx)) * QG_STRIDE + c0);
+            }
+            *(device vec<InT, 4>*)(conv_st_out + ((size_t)b * 3u + s) * CONV_DIM + c0) = v;
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _get_gdp_rollback_pc_pack_192_kernel() -> Any:
+    return mx.fast.metal_kernel(
+        name="ml5_m1max_gdp_rollback_pc_pack_192",
+        input_names=["pc_buf", "ssm_st_in", "conv_st_in", "qkv_gate", "n_keep_arr"],
+        output_names=["ssm_st_out", "conv_st_out"],
+        source=_GDP_ROLLBACK_PC_PACK_192_SOURCE,
+        header=_GDP_METAL_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def gdp_rollback_pc_pack_192(
+    pc_buf: mx.array,
+    init_ss: mx.array,
+    init_cs: mx.array,
+    qkv_gate: mx.array,
+    n_keep: int,
+) -> tuple[mx.array, mx.array]:
+    """Wave 21 (`W21-GDP-PC-PACK`) 1-dispatch zero-barrier 192-TG fused SSM + conv_state rollback (0-ULP!)."""
+    batch, max_t, num_heads, pack_dim = pc_buf.shape
+    assert pack_dim == 580
+    nk = int(n_keep)
+    if not (1 <= nk <= max_t):
+        raise ValueError(f"gdp_rollback_pc_pack_192 n_keep={nk} out of range 1..{max_t}")
+    ssm_f32 = init_ss if init_ss.dtype == mx.float32 else init_ss.astype(mx.float32)
+    cs_dt = init_cs.dtype
+    qg_in = qkv_gate if qkv_gate.dtype == cs_dt else qkv_gate.astype(cs_dt)
+    conv_dim = int(init_cs.shape[2])
+    if mx.default_device() == mx.gpu and (conv_dim & 3) == 0:
+        new_ss, new_cs = _get_gdp_rollback_pc_pack_192_kernel()(
+            inputs=[pc_buf, ssm_f32, init_cs, qg_in, _get_nkeep_arr(nk)],
+            template=[("InT", cs_dt), ("H", num_heads)],
+            grid=(128 * 8, num_heads, batch),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(batch, num_heads, 64, 128), (batch, 3, conv_dim)],
+            output_dtypes=[mx.float32, cs_dt],
+        )
+        return new_ss, new_cs
+    # Exact FP32 CPU fallback
+    s = ssm_f32
+    for t in range(nk):
+        pb = pc_buf[:, t]  # [B, H, 580]
+        g_t = pb[..., 576][:, :, None, None]
+        s = s * g_t
+        for r in range(3):
+            km = pb[..., r * 128 : (r + 1) * 128]
+            vm = pb[..., 384 + r * 64 : 384 + (r + 1) * 64]
+            bm = pb[..., 577 + r][:, :, None]
+            vp = mx.sum(s * km[:, :, None, :], axis=-1)
+            s = s + (bm * (vm - vp))[:, :, :, None] * km[:, :, None, :]
+    if nk < 3:
+        new_cs = mx.concatenate([init_cs[:, nk:, :], qg_in[:, :nk, :conv_dim]], axis=1)
+    else:
+        new_cs = qg_in[:, nk - 3 : nk, :conv_dim]
+    return s, new_cs
+
+
+@lru_cache(maxsize=64)
+def _get_mega_pc_pack_meta(
+    batch: int,
+    seq_len: int,
+    num_heads: int,
+    dtype: mx.Dtype,
+    has_lower_bound: bool,
+) -> tuple[list[tuple[str, Any]], list[tuple[int, ...]], list[mx.Dtype]]:
+    conv_dim = num_heads * 704
+    out_dim = num_heads * 64
+    t_pc = seq_len - 1
+    tmpl = [("InT", dtype), ("H", num_heads), ("HAS_LB", has_lower_bound)]
+    shapes: list[tuple[int, ...]] = [
+        (batch, seq_len, out_dim),
+        (batch, 3, conv_dim),
+        (batch, num_heads, 64, 128),
+        (batch, t_pc, num_heads, 580),
+    ]
+    dtypes = [dtype, dtype, mx.float32, mx.float32]
+    return tmpl, shapes, dtypes
+
+
 @lru_cache(maxsize=64)
 def _get_mega_postconv_meta(
     batch: int,
@@ -2447,6 +2635,24 @@ def _get_mega_postconv_meta(
     return tmpl, shapes, dtypes
 
 
+def _with_xo_meta(
+    tmpl: list[tuple[str, Any]],
+    odtypes: list[mx.Dtype],
+    out_dt: mx.Dtype,
+    x_dt: mx.Dtype | None,
+    fuse_wdb: bool,
+) -> tuple[list[tuple[str, Any]], list[mx.Dtype]]:
+    """Append `OutT` (+ `XT` when fused `w_decay_beta`) for W19 native FP16 `x_in`/`out` support."""
+    t_out = [*tmpl, ("OutT", out_dt)]
+    if fuse_wdb:
+        t_out.append(("XT", out_dt if x_dt is None else x_dt))
+    if odtypes[0] == out_dt:
+        return t_out, odtypes
+    d_out = list(odtypes)
+    d_out[0] = out_dt
+    return t_out, d_out
+
+
 def gdp_mega_fused_postconv(
     proj: mx.array,
     conv_state: mx.array,
@@ -2462,11 +2668,13 @@ def gdp_mega_fused_postconv(
     decay_beta: mx.array | None = None,
     x_in: mx.array | None = None,
     w_decay_beta: mx.array | None = None,
+    out_dtype: mx.Dtype | None = None,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
     """Wave 16 (`W16-GDP`) 1-dispatch 24-TG `v4_pc` emitting tiny 3-key `post_conv` rollback packet."""
     batch, seq_len, p_stride = proj.shape
     assert 2 <= seq_len <= 6 and (p_stride & 3) == 0
     dtype = proj.dtype
+    out_dt = dtype if out_dtype is None else out_dtype
     ssm_f32 = ssm_state if ssm_state.dtype == mx.float32 else ssm_state.astype(mx.float32)
     tmpl, oshapes, odtypes = _get_mega_postconv_meta(
         batch, seq_len, num_heads, dtype, has_lower_bound, split_y=False
@@ -2478,14 +2686,16 @@ def gdp_mega_fused_postconv(
         and (x_in.shape[-1] & 7) == 0
     )
     if can_fwdb:
-        x_3d = x_in if x_in.dtype == dtype else x_in.astype(dtype)
+        x_3d = x_in if x_in.dtype in (mx.bfloat16, mx.float16) else x_in.astype(dtype)
         wdb_2d = w_decay_beta if w_decay_beta.dtype == dtype else w_decay_beta.astype(dtype)
         inputs = [proj, x_3d, wdb_2d, conv_state, conv_w2d, a_log_f32, dt_bias_f32, o_norm_w, ssm_f32, params_arr]
+        tmpl, odtypes = _with_xo_meta(tmpl, odtypes, out_dt, x_3d.dtype, True)
     else:
         db_3d = proj if decay_beta is None else (
             decay_beta if decay_beta.dtype == dtype else decay_beta.astype(dtype)
         )
         inputs = [proj, db_3d, conv_state, conv_w2d, a_log_f32, dt_bias_f32, o_norm_w, ssm_f32, params_arr]
+        tmpl, odtypes = _with_xo_meta(tmpl, odtypes, out_dt, None, False)
     res = _get_gdp_mega_v4_kernel(
         seq_len, with_snap=False, fuse_wdb=can_fwdb, use_wy=False, emit_pc=True
     )(
@@ -2505,23 +2715,23 @@ def _gdp_mega_v4_512_source(
     with_snap: bool = True,
     fuse_wdb: bool = True,
     emit_pc: bool = False,
+    emit_pc_pack: bool = False,
     zero_loop_wdb: bool = False,
 ) -> str:
-    """Wave 17 (`W17-GDP-1`) 1-DISPATCH `512T` (16 SGs, `sv[4]` = 16 regs, ONLY 2 barriers!) GDP mega kernel.
+    """Wave 17/21 (`W17-GDP-1` + `W21-GDP-PC-PACK`) 1-DISPATCH `512T` (16 SGs, `sv[4]`, ONLY 2 barriers!) GDP mega kernel.
 
     Zero extra dispatches (`+0` ops/cyc -> zero CB-boundary risk!), `2x` active SIMDs per M1 Max core
-    (`8 -> 16` SGs/core), halves recurrence state registers (`sv[8] -> sv[4]`), and overlaps Phase 0:
-    - `zero_loop_wdb=False` (`v4_512` / `v4_512_pc`): 100% CONCURRENT `Conv1d+SiLU` (SGs `0..6`) ||
-      `2-SG/row` `w_decay_beta` (SGs `8..15`, 6 exact iters, 0 idle threads, `wdb_red[2][T][4]`)!
-    - `zero_loop_wdb=True` (`v4_512_zl` / `v4_512_zl_pc`): ZERO-LOOP `tid < 384` `1x-x` `w_db`
-      (SGs `0..11`, loads `x[t]` ONCE across all 4 rows -> 4x fewer x loads/unpacks!) ||
-      `v0..v2` Conv1d+SiLU (SGs `12..14`)!
-    - `fuse_wdb=False`: `sg == 7u` loads `db_s` concurrently with `sg 0..6` Conv1d+SiLU!
-    - `0-ULP` bit-exact (`ey=0e+00`) across all `T=1..6` and `mega_postconv` 192-TG rollback!
+    (`8 -> 16` SGs/core), halves recurrence state registers (`sv[8] -> sv[4]`), overlaps Phase 0
+    (`Conv1d` + `ssm_st_in` cold-DRAM pre-load || `w_decay_beta` cold-DRAM fetch!), uses 128-bit `vec8`
+    `conv_w` loads + 4-row ILP batched recurrence + 32-bit `uint` state offsets:
+    - `emit_pc_pack=True` (`v4_512_pcp` / `v4_512_pcp_t3`): ONLY `4` outputs (`out, conv_st_out, ssm_st_out,
+      pc_buf [B, T-1, H, 580] fp32`), ZERO `ssm_h{k}` (`-24..-96 MiB/cyc` cold DRAM/SLC eviction!), ZERO
+      `conv_rb_ring` writes (`-4.3..-6.5 MiB/cyc`), paired with 1-dispatch fused `gdp_rollback_pc_pack_192`!
+    - `0-ULP` bit-exact (`ey=0e+00, es=0e+00, erb=0e+00`) across all `T=1..6` and rollback `n_keep=1..5`!
     """
     assert 1 <= t_steps <= 6
-    assert not (with_snap and emit_pc)
-    if with_snap or emit_pc:
+    assert int(bool(with_snap)) + int(bool(emit_pc)) + int(bool(emit_pc_pack)) <= 1
+    if with_snap or emit_pc or emit_pc_pack:
         assert t_steps >= 2
     with_rb = with_snap or emit_pc
     t_pc = max(1, t_steps - 1)
@@ -2556,43 +2766,60 @@ def _gdp_mega_v4_512_source(
         if with_rb
         else ""
     )
-    pc_write_k = (
-        f"if (sg > 0u && t < {t_pc}u) ((device float4*)(k_pc + ((((size_t)b * {t_pc}u + t) * H + h) * 3u + (sg - 1u)) * 128u))[lane] = qk_v;"
-        if emit_pc
-        else ""
-    )
-    pc_write_v = (
-        f"if (t < {t_pc}u) ((device float2*)(v_pc + ((((size_t)b * {t_pc}u + t) * H + h) * 3u + r) * 64u))[lane] = float2(v0_f, v1_f);"
-        if emit_pc
-        else ""
-    )
-    pc_write_g = (
-        f"""
+    if emit_pc_pack:
+        pc_base = f"(((size_t)b * {t_pc}u + t) * H + h) * 580u"
+        pc_write_k = f"if (sg > 0u && t < {t_pc}u) ((device float4*)(pc_buf + {pc_base} + (sg - 1u) * 128u))[lane] = qk_v;"
+        pc_write_v = f"if (t < {t_pc}u) ((device float2*)(pc_buf + {pc_base} + 384u + r * 64u))[lane] = float2(v0_f, v1_f);"
+        pc_write_g = f"""
+        if (sg == 0u && lane < {t_pc}u) {{
+            device float* gp = pc_buf + (((size_t)b * {t_pc}u + lane) * H + h) * 580u + 576u;
+            gp[0] = g_lane; gp[1] = b0_lane; gp[2] = b1_lane; gp[3] = b2_lane;
+        }}"""
+    elif emit_pc:
+        pc_write_k = f"if (sg > 0u && t < {t_pc}u) ((device float4*)(k_pc + ((((size_t)b * {t_pc}u + t) * H + h) * 3u + (sg - 1u)) * 128u))[lane] = qk_v;"
+        pc_write_v = f"if (t < {t_pc}u) ((device float2*)(v_pc + ((((size_t)b * {t_pc}u + t) * H + h) * 3u + r) * 64u))[lane] = float2(v0_f, v1_f);"
+        pc_write_g = f"""
         if (sg == 0u && lane < {t_pc}u) {{
             device float* gp = gates_pc + (((size_t)b * {t_pc}u + lane) * H + h) * 4u;
             gp[0] = g_lane; gp[1] = b0_lane; gp[2] = b1_lane; gp[3] = b2_lane;
         }}"""
-        if emit_pc
-        else ""
-    )
+    else:
+        pc_write_k = ""
+        pc_write_v = ""
+        pc_write_g = ""
 
     if with_snap:
         snap_select = "\n".join(
-            f"                if (t == {k}u) s_dst4 = (device float4*)(ssm_h{k} + st_head);"
+            f"            else if (t == {k}u) s_dst4 = (device float4*)(ssm_h{k} + st_head);"
             for k in range(t_steps - 1)
         )
         store_step = f"""
-                device float4* s_dst4 = s_out4;
+            device float4* s_dst4 = s_out4;
+            if (false) {{}}
 {snap_select}
-                s_dst4[(size_t)(dv0 + (uint)r) * 32 + lane] = sv[r];"""
+            s_dst4[(dv0 + 0u) * 32u + lane] = sv[0];
+            s_dst4[(dv0 + 1u) * 32u + lane] = sv[1];
+            s_dst4[(dv0 + 2u) * 32u + lane] = sv[2];
+            s_dst4[(dv0 + 3u) * 32u + lane] = sv[3];"""
         store_final = ""
     else:
         store_step = ""
         store_final = """
-    #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        s_out4[(size_t)(dv0 + (uint)r) * 32 + lane] = sv[r];
-    }"""
+    s_out4[(dv0 + 0u) * 32u + lane] = sv[0];
+    s_out4[(dv0 + 1u) * 32u + lane] = sv[1];
+    s_out4[(dv0 + 2u) * 32u + lane] = sv[2];
+    s_out4[(dv0 + 3u) * 32u + lane] = sv[3];"""
+
+    # Wave 21 `ovl_half`: non-w_db SGs issue cold-DRAM `ssm_st_in` loads BEFORE Barrier #1 concurrently with `w_db`!
+    if use_zl:
+        pre_sv_cond = "sg >= 12u"
+        post_sv_cond = "sg < 12u"
+    elif fuse_wdb:
+        pre_sv_cond = "sg < 8u"
+        post_sv_cond = "sg >= 8u"
+    else:
+        pre_sv_cond = "sg >= 8u"
+        post_sv_cond = "sg < 8u"
 
     if use_zl:
         wdb_decl = f"threadgroup float wdb_red[12][{t_steps}][4];"
@@ -2600,7 +2827,7 @@ def _gdp_mega_v4_512_source(
     if (sg < 12u) {{
         const uint D  = x_in_shape[2];
         const uint D8 = D >> 3;
-        const device vec<InT, 8>* x_b8 = (const device vec<InT, 8>*)(x_in + (size_t)b * T_STEPS * D);
+        const device vec<XT, 8>* x_b8 = (const device vec<XT, 8>*)(x_in + (size_t)b * T_STEPS * D);
         const device vec<InT, 8>* wr0  = (const device vec<InT, 8>*)(w_db + (size_t)h * D);
         const device vec<InT, 8>* wr1  = (const device vec<InT, 8>*)(w_db + (size_t)(H + h * 3u + 0u) * D);
         const device vec<InT, 8>* wr2  = (const device vec<InT, 8>*)(w_db + (size_t)(H + h * 3u + 1u) * D);
@@ -2609,7 +2836,7 @@ def _gdp_mega_v4_512_source(
             vec<InT, 8> w0 = wr0[tid], w1 = wr1[tid], w2 = wr2[tid], w3 = wr3[tid];
             #pragma unroll
             for (uint t = 0; t < T_STEPS; ++t) {{
-                vec<InT, 8> xv = x_b8[(size_t)t * 384u + tid];
+                vec<XT, 8> xv = x_b8[(size_t)t * 384u + tid];
                 float4 xa = float4(float(xv[0]), float(xv[1]), float(xv[2]), float(xv[3]));
                 float4 xb = float4(float(xv[4]), float(xv[5]), float(xv[6]), float(xv[7]));
                 float s0 = simd_sum(dot(float4(float(w0[0]), float(w0[1]), float(w0[2]), float(w0[3])), xa) + dot(float4(float(w0[4]), float(w0[5]), float(w0[6]), float(w0[7])), xb));
@@ -2626,7 +2853,7 @@ def _gdp_mega_v4_512_source(
             for (uint t = 0; t < T_STEPS; ++t) {{
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 for (uint c8 = tid; c8 < D8; c8 += 384u) {{
-                    vec<InT, 8> xv = x_b8[(size_t)t * D8 + c8];
+                    vec<XT, 8> xv = x_b8[(size_t)t * D8 + c8];
                     float4 xa = float4(float(xv[0]), float(xv[1]), float(xv[2]), float(xv[3]));
                     float4 xb = float4(float(xv[4]), float(xv[5]), float(xv[6]), float(xv[7]));
                     vec<InT, 8> w0 = wr0[c8], w1 = wr1[c8], w2 = wr2[c8], w3 = wr3[c8];
@@ -2678,7 +2905,7 @@ def _gdp_mega_v4_512_source(
         const uint D8     = D >> 3;
         const size_t w_off = (row == 0u) ? ((size_t)h * D) : ((size_t)(H + h * 3u + (row - 1u)) * D);
         const device vec<InT, 8>* wr   = (const device vec<InT, 8>*)(w_db + w_off);
-        const device vec<InT, 8>* x_b8 = (const device vec<InT, 8>*)(x_in + (size_t)b * T_STEPS * D);
+        const device vec<XT, 8>* x_b8  = (const device vec<XT, 8>*)(x_in + (size_t)b * T_STEPS * D);
 
         float acc[T_STEPS];
         #pragma unroll
@@ -2689,7 +2916,7 @@ def _gdp_mega_v4_512_source(
             float4 wb = float4(float(rw[4]), float(rw[5]), float(rw[6]), float(rw[7]));
             #pragma unroll
             for (uint t = 0; t < T_STEPS; ++t) {{
-                vec<InT, 8> xv = x_b8[(size_t)t * D8 + c8];
+                vec<XT, 8> xv = x_b8[(size_t)t * D8 + c8];
                 float4 xa = float4(float(xv[0]), float(xv[1]), float(xv[2]), float(xv[3]));
                 float4 xb = float4(float(xv[4]), float(xv[5]), float(xv[6]), float(xv[7]));
                 acc[t] += dot(wa, xa) + dot(wb, xb);
@@ -2767,31 +2994,35 @@ def _gdp_mega_v4_512_source(
     threadgroup float  v_s[T_STEPS][3][64];
     threadgroup float  y_s[T_STEPS][64];
     {wdb_decl}
+
+    const size_t st_head = ((size_t)b * H + h) * 8192u;
+    const device float4* s_in4  = (const device float4*)(ssm_st_in  + st_head);
+    device float4*       s_out4 = (device float4*)(ssm_st_out + st_head);
+    const uint dv0 = sg * 4u;
+    float4 sv[4];
 {phase0_pre}
 
     if (sg < 4u) {{
-        size_t base_c = (sg == 0u)
-            ? (size_t)h * 128
-            : (size_t)Q_DIM + ((size_t)h * 3 + (sg - 1u)) * 128;
-        size_t c0 = base_c + lane * 4;
-        vec<InT, 4> h0 = *(const device vec<InT, 4>*)(cs_in + 0 * CONV_DIM + c0);
-        vec<InT, 4> h1 = *(const device vec<InT, 4>*)(cs_in + 1 * CONV_DIM + c0);
-        vec<InT, 4> h2 = *(const device vec<InT, 4>*)(cs_in + 2 * CONV_DIM + c0);
+        uint base_c = (sg == 0u)
+            ? (h * 128u)
+            : (Q_DIM + (h * 3u + (sg - 1u)) * 128u);
+        uint c0 = base_c + lane * 4u;
+        vec<InT, 4> h0 = *(const device vec<InT, 4>*)(cs_in + 0u * CONV_DIM + c0);
+        vec<InT, 4> h1 = *(const device vec<InT, 4>*)(cs_in + 1u * CONV_DIM + c0);
+        vec<InT, 4> h2 = *(const device vec<InT, 4>*)(cs_in + 2u * CONV_DIM + c0);
 {rb_init_q4}
-        vec<InT, 4> cw0 = *(const device vec<InT, 4>*)(conv_w + (c0 + 0) * 4);
-        vec<InT, 4> cw1 = *(const device vec<InT, 4>*)(conv_w + (c0 + 1) * 4);
-        vec<InT, 4> cw2 = *(const device vec<InT, 4>*)(conv_w + (c0 + 2) * 4);
-        vec<InT, 4> cw3 = *(const device vec<InT, 4>*)(conv_w + (c0 + 3) * 4);
+        vec<InT, 8> cwa = *(const device vec<InT, 8>*)(conv_w + (size_t)c0 * 4u);
+        vec<InT, 8> cwb = *(const device vec<InT, 8>*)(conv_w + (size_t)c0 * 4u + 8u);
 
         #pragma unroll
         for (uint t = 0; t < T_STEPS; ++t) {{
             const device InT* p_bt = qkv_gate + ((size_t)b * T_STEPS + t) * QG_STRIDE;
             vec<InT, 4> h3 = *(const device vec<InT, 4>*)(p_bt + c0);
             {rb_step_q4}
-            float a0 = fma(float(h3[0]), float(cw0[3]), fma(float(h2[0]), float(cw0[2]), fma(float(h1[0]), float(cw0[1]), float(h0[0]) * float(cw0[0]))));
-            float a1 = fma(float(h3[1]), float(cw1[3]), fma(float(h2[1]), float(cw1[2]), fma(float(h1[1]), float(cw1[1]), float(h0[1]) * float(cw1[0]))));
-            float a2 = fma(float(h3[2]), float(cw2[3]), fma(float(h2[2]), float(cw2[2]), fma(float(h1[2]), float(cw2[1]), float(h0[2]) * float(cw2[0]))));
-            float a3 = fma(float(h3[3]), float(cw3[3]), fma(float(h2[3]), float(cw3[2]), fma(float(h1[3]), float(cw3[1]), float(h0[3]) * float(cw3[0]))));
+            float a0 = fma(float(h3[0]), float(cwa[3]), fma(float(h2[0]), float(cwa[2]), fma(float(h1[0]), float(cwa[1]), float(h0[0]) * float(cwa[0]))));
+            float a1 = fma(float(h3[1]), float(cwa[7]), fma(float(h2[1]), float(cwa[6]), fma(float(h1[1]), float(cwa[5]), float(h0[1]) * float(cwa[4]))));
+            float a2 = fma(float(h3[2]), float(cwb[3]), fma(float(h2[2]), float(cwb[2]), fma(float(h1[2]), float(cwb[1]), float(h0[2]) * float(cwb[0]))));
+            float a3 = fma(float(h3[3]), float(cwb[7]), fma(float(h2[3]), float(cwb[6]), fma(float(h1[3]), float(cwb[5]), float(h0[3]) * float(cwb[4]))));
             float4 v4 = float4(
                 float(mlx_silu_exact(InT(a0))),
                 float(mlx_silu_exact(InT(a1))),
@@ -2805,52 +3036,54 @@ def _gdp_mega_v4_512_source(
             {pc_write_k}
             h0 = h1; h1 = h2; h2 = h3;
         }}
-        *(device vec<InT, 4>*)(cs_out + 0 * CONV_DIM + c0) = h0;
-        *(device vec<InT, 4>*)(cs_out + 1 * CONV_DIM + c0) = h1;
-        *(device vec<InT, 4>*)(cs_out + 2 * CONV_DIM + c0) = h2;
+        *(device vec<InT, 4>*)(cs_out + 0u * CONV_DIM + c0) = h0;
+        *(device vec<InT, 4>*)(cs_out + 1u * CONV_DIM + c0) = h1;
+        *(device vec<InT, 4>*)(cs_out + 2u * CONV_DIM + c0) = h2;
     }} {v_branch_hdr} {{
         uint r = {v_r_expr};
-        size_t base_v = (size_t)Q_DIM + K_DIM + ((size_t)h * 3 + r) * 64;
-        size_t c0 = base_v + lane * 2;
-        vec<InT, 2> h0 = *(const device vec<InT, 2>*)(cs_in + 0 * CONV_DIM + c0);
-        vec<InT, 2> h1 = *(const device vec<InT, 2>*)(cs_in + 1 * CONV_DIM + c0);
-        vec<InT, 2> h2 = *(const device vec<InT, 2>*)(cs_in + 2 * CONV_DIM + c0);
+        uint c0 = Q_DIM + K_DIM + (h * 3u + r) * 64u + lane * 2u;
+        vec<InT, 2> h0 = *(const device vec<InT, 2>*)(cs_in + 0u * CONV_DIM + c0);
+        vec<InT, 2> h1 = *(const device vec<InT, 2>*)(cs_in + 1u * CONV_DIM + c0);
+        vec<InT, 2> h2 = *(const device vec<InT, 2>*)(cs_in + 2u * CONV_DIM + c0);
 {rb_init_v2}
-        vec<InT, 4> cw0 = *(const device vec<InT, 4>*)(conv_w + (c0 + 0) * 4);
-        vec<InT, 4> cw1 = *(const device vec<InT, 4>*)(conv_w + (c0 + 1) * 4);
+        vec<InT, 8> cwv = *(const device vec<InT, 8>*)(conv_w + (size_t)c0 * 4u);
 
         #pragma unroll
         for (uint t = 0; t < T_STEPS; ++t) {{
             const device InT* p_bt = qkv_gate + ((size_t)b * T_STEPS + t) * QG_STRIDE;
             vec<InT, 2> h3 = *(const device vec<InT, 2>*)(p_bt + c0);
             {rb_step_v2}
-            float a0 = fma(float(h3[0]), float(cw0[3]), fma(float(h2[0]), float(cw0[2]), fma(float(h1[0]), float(cw0[1]), float(h0[0]) * float(cw0[0]))));
-            float a1 = fma(float(h3[1]), float(cw1[3]), fma(float(h2[1]), float(cw1[2]), fma(float(h1[1]), float(cw1[1]), float(h0[1]) * float(cw1[0]))));
+            float a0 = fma(float(h3[0]), float(cwv[3]), fma(float(h2[0]), float(cwv[2]), fma(float(h1[0]), float(cwv[1]), float(h0[0]) * float(cwv[0]))));
+            float a1 = fma(float(h3[1]), float(cwv[7]), fma(float(h2[1]), float(cwv[6]), fma(float(h1[1]), float(cwv[5]), float(h0[1]) * float(cwv[4]))));
             float v0_f = float(mlx_silu_exact(InT(a0)));
             float v1_f = float(mlx_silu_exact(InT(a1)));
-            v_s[t][r][lane * 2 + 0] = v0_f;
-            v_s[t][r][lane * 2 + 1] = v1_f;
+            v_s[t][r][lane * 2u + 0u] = v0_f;
+            v_s[t][r][lane * 2u + 1u] = v1_f;
             {pc_write_v}
             h0 = h1; h1 = h2; h2 = h3;
         }}
-        *(device vec<InT, 2>*)(cs_out + 0 * CONV_DIM + c0) = h0;
-        *(device vec<InT, 2>*)(cs_out + 1 * CONV_DIM + c0) = h1;
-        *(device vec<InT, 2>*)(cs_out + 2 * CONV_DIM + c0) = h2;
+        *(device vec<InT, 2>*)(cs_out + 0u * CONV_DIM + c0) = h0;
+        *(device vec<InT, 2>*)(cs_out + 1u * CONV_DIM + c0) = h1;
+        *(device vec<InT, 2>*)(cs_out + 2u * CONV_DIM + c0) = h2;
     }}{phase0_else}
+
+    if ({pre_sv_cond}) {{
+        sv[0] = s_in4[(dv0 + 0u) * 32u + lane];
+        sv[1] = s_in4[(dv0 + 1u) * 32u + lane];
+        sv[2] = s_in4[(dv0 + 2u) * 32u + lane];
+        sv[3] = s_in4[(dv0 + 3u) * 32u + lane];
+    }}
 
     // BARRIER #1 (ONLY 2 barriers total in 1 single dispatch!)
     threadgroup_barrier(mem_flags::mem_threadgroup);
-{gate_hoist}
 
-    const size_t st_head = ((size_t)b * H + h) * 64 * 128;
-    const device float4* s_in4  = (const device float4*)(ssm_st_in  + st_head);
-    device float4*       s_out4 = (device float4*)(ssm_st_out + st_head);
-    const uint dv0 = sg * 4u;
-    float4 sv[4];
-    #pragma unroll
-    for (int r = 0; r < 4; ++r) {{
-        sv[r] = s_in4[(size_t)(dv0 + (uint)r) * 32 + lane];
+    if ({post_sv_cond}) {{
+        sv[0] = s_in4[(dv0 + 0u) * 32u + lane];
+        sv[1] = s_in4[(dv0 + 1u) * 32u + lane];
+        sv[2] = s_in4[(dv0 + 2u) * 32u + lane];
+        sv[3] = s_in4[(dv0 + 3u) * 32u + lane];
     }}
+{gate_hoist}
 
     #pragma unroll
     for (uint t = 0; t < T_STEPS; ++t) {{
@@ -2860,37 +3093,37 @@ def _gdp_mega_v4_512_source(
         const float b2 = simd_broadcast(b2_lane, t);
         {{
             const float4 kv = qk_s[t][1][lane];
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {{
-                float4 s = sv[r] * g;
-                float vp = simd_sum(dot(s, kv));
-                sv[r] = fma(float4((v_s[t][0][dv0 + (uint)r] - vp) * b0), kv, s);
-            }}
+            float4 s0 = sv[0] * g, s1 = sv[1] * g, s2 = sv[2] * g, s3 = sv[3] * g;
+            float vp0 = simd_sum(dot(s0, kv)), vp1 = simd_sum(dot(s1, kv)), vp2 = simd_sum(dot(s2, kv)), vp3 = simd_sum(dot(s3, kv));
+            sv[0] = fma(float4((v_s[t][0][dv0 + 0u] - vp0) * b0), kv, s0);
+            sv[1] = fma(float4((v_s[t][0][dv0 + 1u] - vp1) * b0), kv, s1);
+            sv[2] = fma(float4((v_s[t][0][dv0 + 2u] - vp2) * b0), kv, s2);
+            sv[3] = fma(float4((v_s[t][0][dv0 + 3u] - vp3) * b0), kv, s3);
         }}
         {{
             const float4 kv = qk_s[t][2][lane];
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {{
-                float4 s = sv[r];
-                float vp = simd_sum(dot(s, kv));
-                sv[r] = fma(float4((v_s[t][1][dv0 + (uint)r] - vp) * b1), kv, s);
-            }}
+            float vp0 = simd_sum(dot(sv[0], kv)), vp1 = simd_sum(dot(sv[1], kv)), vp2 = simd_sum(dot(sv[2], kv)), vp3 = simd_sum(dot(sv[3], kv));
+            sv[0] = fma(float4((v_s[t][1][dv0 + 0u] - vp0) * b1), kv, sv[0]);
+            sv[1] = fma(float4((v_s[t][1][dv0 + 1u] - vp1) * b1), kv, sv[1]);
+            sv[2] = fma(float4((v_s[t][1][dv0 + 2u] - vp2) * b1), kv, sv[2]);
+            sv[3] = fma(float4((v_s[t][1][dv0 + 3u] - vp3) * b1), kv, sv[3]);
         }}
         {{
             const float4 kv = qk_s[t][3][lane];
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {{
-                float4 s = sv[r];
-                float vp = simd_sum(dot(s, kv));
-                sv[r] = fma(float4((v_s[t][2][dv0 + (uint)r] - vp) * b2), kv, s);{store_step}
-            }}
+            float vp0 = simd_sum(dot(sv[0], kv)), vp1 = simd_sum(dot(sv[1], kv)), vp2 = simd_sum(dot(sv[2], kv)), vp3 = simd_sum(dot(sv[3], kv));
+            sv[0] = fma(float4((v_s[t][2][dv0 + 0u] - vp0) * b2), kv, sv[0]);
+            sv[1] = fma(float4((v_s[t][2][dv0 + 1u] - vp1) * b2), kv, sv[1]);
+            sv[2] = fma(float4((v_s[t][2][dv0 + 2u] - vp2) * b2), kv, sv[2]);
+            sv[3] = fma(float4((v_s[t][2][dv0 + 3u] - vp3) * b2), kv, sv[3]);{store_step}
         }}
         {{
             const float4 qv = qk_s[t][0][lane];
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {{
-                float yv = simd_sum(dot(sv[r], qv));
-                if (lane == 0u) y_s[t][dv0 + (uint)r] = float(InT(yv));
+            float y0 = simd_sum(dot(sv[0], qv)), y1 = simd_sum(dot(sv[1], qv)), y2 = simd_sum(dot(sv[2], qv)), y3 = simd_sum(dot(sv[3], qv));
+            if (lane == 0u) {{
+                y_s[t][dv0 + 0u] = float(InT(y0));
+                y_s[t][dv0 + 1u] = float(InT(y1));
+                y_s[t][dv0 + 2u] = float(InT(y2));
+                y_s[t][dv0 + 3u] = float(InT(y3));
             }}
         }}
     }}
@@ -2903,24 +3136,25 @@ def _gdp_mega_v4_512_source(
         const uint t = sg;
         const device InT* gate_h = qkv_gate + ((size_t)b * T_STEPS + t) * QG_STRIDE + CONV_DIM + h * 64;
         const device InT* nw_h   = o_norm_w + h * 64;
-        device InT* out_h = out + ((size_t)b * T_STEPS + t) * OUT_DIM + h * 64;
+        device OutT* out_h = out + ((size_t)b * T_STEPS + t) * OUT_DIM + h * 64;
         const uint i0 = lane, i1 = lane + 32;
         const float g0 = float(gate_h[i0]), g1 = float(gate_h[i1]);
         const float v0 = y_s[t][i0] * (g0 * mlx_sigmoid_f32(g0));
         const float v1 = y_s[t][i1] * (g1 * mlx_sigmoid_f32(g1));
         const float inv_rms = rsqrt(simd_sum(v0 * v0 + v1 * v1) * (1.0f / 64.0f) + params[1]);
-        out_h[i0] = InT(v0 * inv_rms * float(nw_h[i0]));
-        out_h[i1] = InT(v1 * inv_rms * float(nw_h[i1]));
+        out_h[i0] = OutT(v0 * inv_rms * float(nw_h[i0]));
+        out_h[i1] = OutT(v1 * inv_rms * float(nw_h[i1]));
     }}
 """
 
 
-@lru_cache(maxsize=96)
+@lru_cache(maxsize=128)
 def _get_gdp_mega_v4_512_kernel(
     t_steps: int,
     with_snap: bool,
     fuse_wdb: bool,
     emit_pc: bool = False,
+    emit_pc_pack: bool = False,
     zero_loop_wdb: bool = False,
 ) -> Any:
     zl = bool(zero_loop_wdb and fuse_wdb)
@@ -2931,16 +3165,23 @@ def _get_gdp_mega_v4_512_kernel(
     )
     if with_snap:
         out_names = ["out", "conv_st_out", "ssm_st_out", "conv_rb_ring", *[f"ssm_h{k}" for k in range(t_steps - 1)]]
+    elif emit_pc_pack:
+        out_names = ["out", "conv_st_out", "ssm_st_out", "pc_buf"]
     elif emit_pc:
         out_names = ["out", "conv_st_out", "ssm_st_out", "conv_rb_ring", "k_pc", "v_pc", "gates_pc"]
     else:
         out_names = ["out", "conv_st_out", "ssm_st_out"]
     return mx.fast.metal_kernel(
-        name=f"ml5_m1max_gdp_v4_512_t{t_steps}_s{int(with_snap)}_pc{int(emit_pc)}_w{int(fuse_wdb)}_zl{int(zl)}",
+        name=f"ml5_m1max_gdp_v4_512_t{t_steps}_s{int(with_snap)}_pc{int(emit_pc)}_pcp{int(emit_pc_pack)}_w{int(fuse_wdb)}_zl{int(zl)}",
         input_names=in_names,
         output_names=out_names,
         source=_gdp_mega_v4_512_source(
-            t_steps, with_snap=with_snap, fuse_wdb=fuse_wdb, emit_pc=emit_pc, zero_loop_wdb=zl
+            t_steps,
+            with_snap=with_snap,
+            fuse_wdb=fuse_wdb,
+            emit_pc=emit_pc,
+            emit_pc_pack=emit_pc_pack,
+            zero_loop_wdb=zl,
         ),
         header=_GDP_METAL_HEADER,
         ensure_row_contiguous=True,
@@ -2961,15 +3202,23 @@ def gdp_mega_v4_512(
     has_lower_bound: bool,
     with_snap: bool = False,
     emit_pc: bool = False,
+    emit_pc_pack: bool = False,
     zero_loop_wdb: bool = False,
     decay_beta: mx.array | None = None,
     x_in: mx.array | None = None,
     w_decay_beta: mx.array | None = None,
+    out_dtype: mx.Dtype | None = None,
 ) -> tuple[Any, ...]:
-    """Wave 17 (`W17-GDP-1`) 1-dispatch `512T` (16 SGs, `sv[4]`) overlapped / zero-loop GDP mega kernel."""
+    """Wave 17/21 (`W17-GDP-1` + `W21-GDP-PC-PACK`) 1-dispatch `512T` (16 SGs, `sv[4]`) overlapped / packed-PC GDP mega kernel.
+
+    Wave 19 (`W19-FP16-NORM-FEED`): natively accepts `x_in` in `mx.float16` (`XT=half`, 0 cast!) while
+    keeping `proj`/`conv_state`/`conv_w2d`/`w_decay_beta` in `bfloat16`, and optionally emits `out` in
+    `out_dtype=mx.float16` (`OutT=half`, 0 cast straight into `32L Q8 gdp.o_proj`!).
+    """
     batch, seq_len, p_stride = proj.shape
     assert 1 <= seq_len <= 6 and (p_stride & 3) == 0
     dtype = proj.dtype
+    out_dt = dtype if out_dtype is None else out_dtype
     ssm_f32 = ssm_state if ssm_state.dtype == mx.float32 else ssm_state.astype(mx.float32)
     can_fwdb = (
         x_in is not None
@@ -2977,17 +3226,11 @@ def gdp_mega_v4_512(
         and dtype in (mx.bfloat16, mx.float16)
         and (x_in.shape[-1] & 7) == 0
     )
-    if can_fwdb:
-        x_3d = x_in if x_in.dtype == dtype else x_in.astype(dtype)
-        wdb_2d = w_decay_beta if w_decay_beta.dtype == dtype else w_decay_beta.astype(dtype)
-        inputs = [proj, x_3d, wdb_2d, conv_state, conv_w2d, a_log_f32, dt_bias_f32, o_norm_w, ssm_f32, params_arr]
-    else:
-        db_3d = proj if decay_beta is None else (
-            decay_beta if decay_beta.dtype == dtype else decay_beta.astype(dtype)
+    if emit_pc_pack:
+        tmpl, oshapes, odtypes = _get_mega_pc_pack_meta(
+            batch, seq_len, num_heads, dtype, has_lower_bound
         )
-        inputs = [proj, db_3d, conv_state, conv_w2d, a_log_f32, dt_bias_f32, o_norm_w, ssm_f32, params_arr]
-
-    if emit_pc:
+    elif emit_pc:
         tmpl, oshapes, odtypes = _get_mega_postconv_meta(
             batch, seq_len, num_heads, dtype, has_lower_bound, split_y=False
         )
@@ -2995,8 +3238,20 @@ def gdp_mega_v4_512(
         tmpl, oshapes, odtypes = _get_mega_dispatch_meta(
             batch, seq_len, num_heads, dtype, has_lower_bound, with_snap
         )
+    if can_fwdb:
+        x_3d = x_in if x_in.dtype in (mx.bfloat16, mx.float16) else x_in.astype(dtype)
+        wdb_2d = w_decay_beta if w_decay_beta.dtype == dtype else w_decay_beta.astype(dtype)
+        inputs = [proj, x_3d, wdb_2d, conv_state, conv_w2d, a_log_f32, dt_bias_f32, o_norm_w, ssm_f32, params_arr]
+        tmpl, odtypes = _with_xo_meta(tmpl, odtypes, out_dt, x_3d.dtype, True)
+    else:
+        db_3d = proj if decay_beta is None else (
+            decay_beta if decay_beta.dtype == dtype else decay_beta.astype(dtype)
+        )
+        inputs = [proj, db_3d, conv_state, conv_w2d, a_log_f32, dt_bias_f32, o_norm_w, ssm_f32, params_arr]
+        tmpl, odtypes = _with_xo_meta(tmpl, odtypes, out_dt, None, False)
+
     res = _get_gdp_mega_v4_512_kernel(
-        seq_len, with_snap, can_fwdb, emit_pc=emit_pc, zero_loop_wdb=zero_loop_wdb
+        seq_len, with_snap, can_fwdb, emit_pc=emit_pc, emit_pc_pack=emit_pc_pack, zero_loop_wdb=zero_loop_wdb
     )(
         inputs=inputs,
         template=tmpl,
@@ -3007,6 +3262,8 @@ def gdp_mega_v4_512(
     )
     if with_snap:
         return res[0], res[1], res[2], res[3], tuple(res[4:])
+    if emit_pc_pack:
+        return res[0], res[1], res[2], res[3]
     if emit_pc:
         return res[0], res[1], res[2], res[3], res[4], res[5], res[6]
     return res[0], res[1], res[2]
@@ -3150,6 +3407,7 @@ def gdp_mega_fused_with_snapshots(
     mt_n_sgs: int = 8,
     use_t2_spec: bool = True,
     use_v4: bool | None = None,
+    out_dtype: mx.Dtype | None = None,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array, tuple[mx.array, ...]]:
     """Wave 11/12/14 (`W11-D1` + `W12-D3`) single-dispatch mega-fused GDP verify kernel WITH fused `T-1` FP32 snapshots."""
     batch, seq_len, p_stride = proj.shape
@@ -3169,8 +3427,9 @@ def gdp_mega_fused_with_snapshots(
         and (x_in.shape[-1] & 7) == 0
     )
     if v4_on and mt_n_sgs == 8 and (p_stride & 3) == 0:
+        out_dt = dtype if out_dtype is None else out_dtype
         if can_fwdb:
-            x_3d = x_in if x_in.dtype == dtype else x_in.astype(dtype)
+            x_3d = x_in if x_in.dtype in (mx.bfloat16, mx.float16) else x_in.astype(dtype)
             wdb_2d = w_decay_beta if w_decay_beta.dtype == dtype else w_decay_beta.astype(dtype)
             inputs = [
                 proj,
@@ -3184,6 +3443,7 @@ def gdp_mega_fused_with_snapshots(
                 ssm_f32,
                 params_arr,
             ]
+            v4_tmpl, v4_dtypes = _with_xo_meta(template, out_dtypes, out_dt, x_3d.dtype, True)
         else:
             db_3d = proj if decay_beta is None else (
                 decay_beta if decay_beta.dtype == dtype else decay_beta.astype(dtype)
@@ -3199,15 +3459,16 @@ def gdp_mega_fused_with_snapshots(
                 ssm_f32,
                 params_arr,
             ]
+            v4_tmpl, v4_dtypes = _with_xo_meta(template, out_dtypes, out_dt, None, False)
         res = _get_gdp_mega_v4_kernel(
             seq_len, with_snap=True, fuse_wdb=can_fwdb, use_wy=use_wy
         )(
             inputs=inputs,
-            template=template,
+            template=v4_tmpl,
             grid=(num_heads * 256, batch, 1),
             threadgroup=(256, 1, 1),
             output_shapes=out_shapes,
-            output_dtypes=out_dtypes,
+            output_dtypes=v4_dtypes,
         )
         return res[0], res[1], res[2], res[3], tuple(res[4:])
 
@@ -3333,6 +3594,7 @@ def gdp_mega_fused(
     mt_n_sgs: int = 8,
     use_t2_spec: bool = True,
     use_v4: bool | None = None,
+    out_dtype: mx.Dtype | None = None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Single-dispatch mega-fused GDP kernel for T=1 decode and T=2..6 MTP verify."""
     batch, seq_len, p_stride = proj.shape
@@ -3348,11 +3610,12 @@ def gdp_mega_fused(
         and (x_in.shape[-1] & 7) == 0
     )
     if v4_on and mt_n_sgs == 8 and 1 <= seq_len <= 6 and (p_stride & 3) == 0:
+        out_dt = dtype if out_dtype is None else out_dtype
         template, out_shapes, out_dtypes = _get_mega_dispatch_meta(
             batch, seq_len, num_heads, dtype, has_lower_bound, False
         )
         if can_fwdb:
-            x_3d = x_in if x_in.dtype == dtype else x_in.astype(dtype)
+            x_3d = x_in if x_in.dtype in (mx.bfloat16, mx.float16) else x_in.astype(dtype)
             wdb_2d = w_decay_beta if w_decay_beta.dtype == dtype else w_decay_beta.astype(dtype)
             inputs = [
                 proj,
@@ -3366,6 +3629,7 @@ def gdp_mega_fused(
                 ssm_f32,
                 params_arr,
             ]
+            v4_tmpl, v4_dtypes = _with_xo_meta(template, out_dtypes, out_dt, x_3d.dtype, True)
         else:
             db_3d = proj if decay_beta is None else (
                 decay_beta if decay_beta.dtype == dtype else decay_beta.astype(dtype)
@@ -3381,15 +3645,16 @@ def gdp_mega_fused(
                 ssm_f32,
                 params_arr,
             ]
+            v4_tmpl, v4_dtypes = _with_xo_meta(template, out_dtypes, out_dt, None, False)
         return _get_gdp_mega_v4_kernel(
             seq_len, with_snap=False, fuse_wdb=can_fwdb, use_wy=use_wy
         )(
             inputs=inputs,
-            template=template,
+            template=v4_tmpl,
             grid=(num_heads * 256, batch, 1),
             threadgroup=(256, 1, 1),
             output_shapes=out_shapes,
-            output_dtypes=out_dtypes,
+            output_dtypes=v4_dtypes,
         )
 
     db_src = proj if decay_beta is None else (
@@ -4915,15 +5180,16 @@ def project_gdp_inputs_split(
 
     fused_w = fuse_gdp_in_proj_zero_copy(attn)
     if fused_w is not None:
+        x_f = x if x.dtype == fused_w.dtype else x.astype(fused_w.dtype)
         if (
             skinny_linear_fn is not None
             and 2 <= rows <= 6
-            and x.dtype == mx.bfloat16
+            and x_f.dtype == mx.bfloat16
             and fused_w.dtype == mx.bfloat16
             and is_gpu
         ):
-            return skinny_linear_fn(x, fused_w), None
-        return mx.matmul(x, fused_w.T), None
+            return skinny_linear_fn(x_f, fused_w), None
+        return mx.matmul(x_f, fused_w.T), None
 
     wqg = attn.wqkv_gate
     wdb = attn.w_decay_beta
@@ -4939,21 +5205,26 @@ def project_gdp_inputs_split(
     ):
         qkv_gate = skinny_linear_fn(x, wqg.weight)
     else:
-        qkv_gate = wqg(x)
+        if _is_plain_nobias_linear(wqg) and x.dtype != wqg.weight.dtype:
+            qkv_gate = wqg(x.astype(wqg.weight.dtype))
+        else:
+            qkv_gate = wqg(x)
 
+    wdb_is_plain = _is_plain_nobias_linear(wdb)
+    x_wdb = x if (not wdb_is_plain or x.dtype == wdb.weight.dtype) else x.astype(wdb.weight.dtype)
     if (
         skinny_linear_fn is not None
         and 2 <= rows <= 6
         and is_gpu
-        and _is_plain_nobias_linear(wdb)
-        and x.dtype == mx.bfloat16
+        and wdb_is_plain
+        and x_wdb.dtype == mx.bfloat16
         and wdb.weight.dtype == mx.bfloat16
     ):
-        decay_beta = skinny_linear_fn(x, wdb.weight)
+        decay_beta = skinny_linear_fn(x_wdb, wdb.weight)
     elif q8_linear_fn is not None and 2 <= rows <= 6 and is_gpu and _is_quantized_linear(wdb):
         decay_beta = q8_linear_fn(x, wdb)
     else:
-        decay_beta = wdb(x)
+        decay_beta = wdb(x_wdb)
 
     return qkv_gate, decay_beta
 
@@ -5205,18 +5476,23 @@ def _get_v4_dispatch(
     with_snap: bool,
     fuse_wdb: bool,
     use_wy: bool,
+    x_dtype: mx.Dtype | None = None,
+    out_dtype: mx.Dtype | None = None,
 ) -> tuple[Any, list[tuple[str, Any]], list[tuple[int, ...]], list[mx.Dtype], tuple[int, int, int]]:
-    k = (batch, seq_len, num_heads, dtype, has_lower_bound, with_snap, fuse_wdb, use_wy)
+    out_dt = dtype if out_dtype is None else out_dtype
+    x_dt = dtype if x_dtype is None else x_dtype
+    k = (batch, seq_len, num_heads, dtype, has_lower_bound, with_snap, fuse_wdb, use_wy, x_dt if fuse_wdb else None, out_dt)
     entry = _V4_DISPATCH_CACHE.get(k)
     if entry is None:
         tmpl, shapes, dtypes = _get_mega_dispatch_meta(
             batch, seq_len, num_heads, dtype, has_lower_bound, with_snap
         )
+        tmpl, dtypes = _with_xo_meta(tmpl, dtypes, out_dt, x_dt, fuse_wdb)
         kern = _get_gdp_mega_v4_kernel(
             seq_len, with_snap=with_snap, fuse_wdb=fuse_wdb, use_wy=use_wy
         )
         entry = (kern, tmpl, shapes, dtypes, (num_heads * 256, batch, 1))
-        if len(_V4_DISPATCH_CACHE) < 128:
+        if len(_V4_DISPATCH_CACHE) < 256:
             _V4_DISPATCH_CACHE[k] = entry
     return entry
 
@@ -5254,6 +5530,9 @@ def _get_gdp_fast_meta(attn: nn.Module, dtype: mx.Dtype) -> tuple[Any, ...]:
     a_log = attn.A_log
     dt_bias = attn.dt_bias
 
+    # Wave 19 (`W19-FP16-NORM-FEED`): decouple `state_dt = cw.dtype` (BF16 weights/cache!)
+    # from `x.dtype` (`float16` norm feed!) so `can_mega_static` & `wdb_plain_same` stay True!
+    state_dt = cw.dtype
     can_mega_static = (
         attn.head_k_dim == 128
         and attn.head_v_dim == 64
@@ -5261,14 +5540,15 @@ def _get_gdp_fast_meta(attn: nn.Module, dtype: mx.Dtype) -> tuple[Any, ...]:
         and attn.conv_kernel_size == 4
         and attn.num_k_heads == attn.num_v_heads
         and dtype in (mx.bfloat16, mx.float16, mx.float32)
-        and cw.dtype == dtype
-        and onw.dtype == dtype
+        and state_dt in (mx.bfloat16, mx.float16, mx.float32)
+        and onw.dtype == state_dt
+        and (dtype == state_dt or (dtype in (mx.bfloat16, mx.float16) and state_dt in (mx.bfloat16, mx.float16)))
     )
     fused_in_proj = fuse_gdp_in_proj_zero_copy(attn)
     wdb_plain_same = (
         fused_in_proj is None
         and _is_plain_nobias_linear(wdb)
-        and wdb.weight.dtype == dtype
+        and wdb.weight.dtype == state_dt
     )
     wqg_kind = 2 if _is_quantized_linear(wqg) else (
         1 if (_is_plain_nobias_linear(wqg) and wqg.weight.dtype == mx.bfloat16) else 0
@@ -5365,6 +5645,24 @@ def gdp_attention_forward_fast(
             onorm_eps,
         ) = _get_gdp_fast_meta(attn, dtype)
         if can_mega_static:
+            state_dt = conv_w2d.dtype if conv_w2d is not None else dtype
+            rows = batch * seq_len
+            # W19/W20-FP16-NORM-FEED: emit `OutT=float16` ONLY when `o_proj` executes a native-`half`
+            # kernel at this exact `rows = M` (zero hidden `astype(bfloat16)` casts on `m1_qmv` / `stock_bf16`!).
+            if dtype == mx.float16 and op_kind == 2:
+                _op_routes = getattr(op, "_decode_routes", None)
+                if _op_routes is None:
+                    _op_native_f16 = True
+                else:
+                    _op_rn = (
+                        _op_routes.get(rows, "stock_bf16")
+                        if isinstance(_op_routes, dict)
+                        else _op_routes
+                    )
+                    _op_native_f16 = _is_native_f16_trunk_route(_op_rn)
+                out_dt = mx.float16 if _op_native_f16 else state_dt
+            else:
+                out_dt = state_dt
             v4_on = _use_mega_v4_default()
             mega_mode = _get_mega_mode_default() if v4_on else "v4"
             use_fused_wdb = (
@@ -5372,29 +5670,33 @@ def gdp_attention_forward_fast(
                 and _use_fuse_wdb_default()
                 and wdb_plain_same
                 and dtype in (mx.bfloat16, mx.float16)
+                and state_dt in (mx.bfloat16, mx.float16)
                 and (hidden & 7) == 0
             )
-            rows = batch * seq_len
             if use_fused_wdb:
                 if q8_linear_fn is not None and 2 <= rows <= 6 and wqg_kind == 2:
                     qkv_gate = q8_linear_fn(x, wqg)
                 elif skinny_linear_fn is not None and 2 <= rows <= 6 and wqg_kind == 1 and dtype == mx.bfloat16:
                     qkv_gate = skinny_linear_fn(x, wqg.weight)
                 else:
-                    qkv_gate = wqg(x)
+                    if wqg_kind != 2 and dtype != state_dt:
+                        qkv_gate = wqg(x.astype(state_dt))
+                    else:
+                        qkv_gate = wqg(x)
                 decay_beta = None
                 x_arg: mx.array | None = x
                 wdb_arg: mx.array | None = wdb_w
             elif fused_in_proj is not None:
+                x_f = x if dtype == fused_in_proj.dtype else x.astype(fused_in_proj.dtype)
                 if (
                     skinny_linear_fn is not None
                     and 2 <= rows <= 6
-                    and dtype == mx.bfloat16
+                    and x_f.dtype == mx.bfloat16
                     and fused_in_proj.dtype == mx.bfloat16
                 ):
-                    qkv_gate = skinny_linear_fn(x, fused_in_proj)
+                    qkv_gate = skinny_linear_fn(x_f, fused_in_proj)
                 else:
-                    qkv_gate = mx.matmul(x, fused_in_proj_t)
+                    qkv_gate = mx.matmul(x_f, fused_in_proj_t)
                 decay_beta = None
                 x_arg = None
                 wdb_arg = None
@@ -5405,10 +5707,13 @@ def gdp_attention_forward_fast(
                 x_arg = None
                 wdb_arg = None
 
+            if qkv_gate.dtype != state_dt:
+                qkv_gate = qkv_gate.astype(state_dt)
+
             conv_state = (
                 init_cs
                 if init_cs is not None
-                else mx.zeros((batch, 3, conv_dim), dtype=dtype)
+                else mx.zeros((batch, 3, conv_dim), dtype=state_dt)
             )
             ssm_state = (
                 init_ss
@@ -5472,16 +5777,27 @@ def gdp_attention_forward_fast(
                                 gdn_sink.append(("proj_replay", attn, qkv_gate, init_cs, init_ss))
                             else:
                                 gdn_sink.append(("proj_replay_split", attn, qkv_gate, decay_beta, init_cs, init_ss))
-                elif mega_mode in ("v4_512", "v4_512_pc", "v4_512_zl", "v4_512_zl_pc") and not use_wy_mega:
+                elif mega_mode in ("v4_512", "v4_512_pc", "v4_512_pcp", "v4_512_pcp_t3", "v4_512_zl", "v4_512_zl_pc") and not use_wy_mega:
                     is_zl = mega_mode in ("v4_512_zl", "v4_512_zl_pc")
                     is_pc = mega_mode in ("v4_512_pc", "v4_512_zl_pc")
+                    is_pcp = (mega_mode == "v4_512_pcp") or (mega_mode == "v4_512_pcp_t3" and seq_len >= 3)
                     if snap_enabled and seq_len <= snap_max_t:
-                        if is_pc:
+                        if is_pcp:
+                            out, new_cs, new_ss, pc_buf = gdp_mega_v4_512(
+                                qkv_gate, conv_state, conv_w2d, a_log_f32, dt_bias_f32, onw,
+                                ssm_f32, params_arr, num_heads=num_heads, has_lower_bound=has_lb,
+                                emit_pc_pack=True, zero_loop_wdb=is_zl,
+                                decay_beta=decay_beta, x_in=x_arg, w_decay_beta=wdb_arg,
+                                out_dtype=out_dt,
+                            )
+                            gdn_sink.append(("mega_postconv_pack", pc_buf, conv_state, qkv_gate, ssm_f32))
+                        elif is_pc:
                             out, new_cs, new_ss, conv_rb_ring, k_pc, v_pc, gates_pc = gdp_mega_v4_512(
                                 qkv_gate, conv_state, conv_w2d, a_log_f32, dt_bias_f32, onw,
                                 ssm_f32, params_arr, num_heads=num_heads, has_lower_bound=has_lb,
                                 emit_pc=True, zero_loop_wdb=is_zl,
                                 decay_beta=decay_beta, x_in=x_arg, w_decay_beta=wdb_arg,
+                                out_dtype=out_dt,
                             )
                             gdn_sink.append(("mega_postconv", k_pc, v_pc, gates_pc, conv_rb_ring, ssm_f32))
                         else:
@@ -5490,6 +5806,7 @@ def gdp_attention_forward_fast(
                                 ssm_f32, params_arr, num_heads=num_heads, has_lower_bound=has_lb,
                                 with_snap=True, zero_loop_wdb=is_zl,
                                 decay_beta=decay_beta, x_in=x_arg, w_decay_beta=wdb_arg,
+                                out_dtype=out_dt,
                             )
                             gdn_sink.append(("mega_snapshot", ssm_hist, conv_rb_ring))
                     else:
@@ -5498,6 +5815,7 @@ def gdp_attention_forward_fast(
                             ssm_f32, params_arr, num_heads=num_heads, has_lower_bound=has_lb,
                             zero_loop_wdb=is_zl,
                             decay_beta=decay_beta, x_in=x_arg, w_decay_beta=wdb_arg,
+                            out_dtype=out_dt,
                         )
                         if gdn_sink is not None:
                             if use_fused_wdb:
@@ -5511,11 +5829,13 @@ def gdp_attention_forward_fast(
                         qkv_gate, conv_state, conv_w2d, a_log_f32, dt_bias_f32, onw,
                         ssm_f32, params_arr, num_heads=num_heads, has_lower_bound=has_lb,
                         decay_beta=decay_beta, x_in=x_arg, w_decay_beta=wdb_arg,
+                        out_dtype=out_dt,
                     )
                     gdn_sink.append(("mega_postconv", k_pc, v_pc, gates_pc, conv_rb_ring, ssm_f32))
                 elif snap_enabled and seq_len <= snap_max_t:
                     kern, tmpl, oshapes, odtypes, grid = _get_v4_dispatch(
-                        batch, seq_len, num_heads, dtype, has_lb, True, use_fused_wdb, use_wy_mega
+                        batch, seq_len, num_heads, state_dt, has_lb, True, use_fused_wdb, use_wy_mega,
+                        x_dtype=dtype, out_dtype=out_dt,
                     )
                     if use_fused_wdb:
                         res = kern(
@@ -5525,7 +5845,7 @@ def gdp_attention_forward_fast(
                         )
                     else:
                         db_3d = qkv_gate if decay_beta is None else (
-                            decay_beta if decay_beta.dtype == dtype else decay_beta.astype(dtype)
+                            decay_beta if decay_beta.dtype == state_dt else decay_beta.astype(state_dt)
                         )
                         res = kern(
                             inputs=[qkv_gate, db_3d, conv_state, conv_w2d, a_log_f32, dt_bias_f32, onw, ssm_f32, params_arr],
@@ -5536,7 +5856,8 @@ def gdp_attention_forward_fast(
                     gdn_sink.append(("mega_snapshot", tuple(res[4:]), res[3]))
                 else:
                     kern, tmpl, oshapes, odtypes, grid = _get_v4_dispatch(
-                        batch, seq_len, num_heads, dtype, has_lb, False, use_fused_wdb, use_wy_mega
+                        batch, seq_len, num_heads, state_dt, has_lb, False, use_fused_wdb, use_wy_mega,
+                        x_dtype=dtype, out_dtype=out_dt,
                     )
                     if use_fused_wdb:
                         out, new_cs, new_ss = kern(
@@ -5546,7 +5867,7 @@ def gdp_attention_forward_fast(
                         )
                     else:
                         db_3d = qkv_gate if decay_beta is None else (
-                            decay_beta if decay_beta.dtype == dtype else decay_beta.astype(dtype)
+                            decay_beta if decay_beta.dtype == state_dt else decay_beta.astype(state_dt)
                         )
                         out, new_cs, new_ss = kern(
                             inputs=[qkv_gate, db_3d, conv_state, conv_w2d, a_log_f32, dt_bias_f32, onw, ssm_f32, params_arr],
@@ -5616,10 +5937,14 @@ def gdp_attention_forward_fast(
 
             if 2 <= rows <= 6:
                 if q8_linear_fn is not None and op_kind == 2:
-                    return q8_linear_fn(out, op)
-                if skinny_linear_fn is not None and op_kind == 1 and out.dtype == mx.bfloat16:
-                    return skinny_linear_fn(out, op.weight)
-            return op(out)
+                    y = q8_linear_fn(out, op)
+                elif skinny_linear_fn is not None and op_kind == 1 and out.dtype == mx.bfloat16:
+                    y = skinny_linear_fn(out, op.weight)
+                else:
+                    y = op(out)
+            else:
+                y = op(out)
+            return y if y.dtype == state_dt else y.astype(state_dt)
 
     qkv_gate, decay_beta = project_gdp_inputs_split(
         attn, x, skinny_linear_fn=skinny_linear_fn, q8_linear_fn=q8_linear_fn
@@ -5705,7 +6030,8 @@ def gdp_attention_forward_fast(
                     positions = (ends[:, None] + mx.arange(n_keep))[..., None]
                     cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
                 else:
-                    cache[0] = conv_input[:, -n_keep:, :]
+                    state = conv_input[:, -n_keep:, :]
+                    cache[0] = mx.contiguous(state) if seq_len > 8 else state
             silu_qkv = nn.silu(attn.conv1d(conv_input))
 
         q, k, v = mx.split(silu_qkv, [attn.q_dim, attn.q_dim + attn.k_dim], axis=-1)
@@ -5844,6 +6170,17 @@ def rollback_gdp_cache_entry(
             else conv_rb_ring[:, n_keep - 1 : n_keep + 2, :]
         )
         cache[1] = ssm_hist[n_keep - 1]
+        cache.advance(-trim)
+    elif tag == "mega_postconv_pack":
+        _, pc_buf, init_cs, qkv_gate, init_ss = entry
+        max_keep = int(pc_buf.shape[1])
+        if not (1 <= n_keep <= max_keep):
+            raise ValueError(
+                f"mega_postconv_pack rollback n_keep={n_keep} out of range 1..{max_keep}"
+            )
+        new_ss, new_cs = gdp_rollback_pc_pack_192(pc_buf, init_ss, init_cs, qkv_gate, n_keep)
+        cache[0] = new_cs
+        cache[1] = new_ss
         cache.advance(-trim)
     elif tag == "mega_postconv":
         _, k_pc, v_pc, gates_pc, conv_rb_ring, init_ss = entry
@@ -6056,7 +6393,7 @@ def warmup_m1max_gdp_kernels(
                     to_eval.append(res_v5[0])
                     if not is_snap_m and snap_t == t_start:
                         to_eval.append(gdp_rollback_postconv_192(res_v5[4], res_v5[5], res_v5[6], ss, 1))
-            elif mega_mode in ("v4_512", "v4_512_pc", "v4_512_zl", "v4_512_zl_pc"):
+            elif mega_mode in ("v4_512", "v4_512_pc", "v4_512_pcp", "v4_512_pcp_t3", "v4_512_zl", "v4_512_zl_pc"):
                 is_zl = mega_mode in ("v4_512_zl", "v4_512_zl_pc")
                 is_pc = mega_mode in ("v4_512_pc", "v4_512_zl_pc")
                 o1_512 = gdp_mega_v4_512(
@@ -6065,18 +6402,27 @@ def warmup_m1max_gdp_kernels(
                     zero_loop_wdb=is_zl, x_in=x1, w_decay_beta=wdb1,
                 )
                 to_eval.append(o1_512[0])
+                pcp_rb_warmed = False
                 for snap_t in range(2, max_snap_t + 1):
                     pt_qg = mx.zeros((1, snap_t, conv_dim + out_dim), dtype=dtype)
                     xt = mx.zeros((1, snap_t, 64), dtype=dtype)
                     wdbt = mx.zeros((num_heads * 4, 64), dtype=dtype)
+                    is_pcp_t = (mega_mode == "v4_512_pcp") or (mega_mode == "v4_512_pcp_t3" and snap_t >= 3)
                     res_512 = gdp_mega_v4_512(
                         pt_qg, cs, cw, al, db, nw, ss, par,
                         num_heads=num_heads, has_lower_bound=has_lower_bound,
-                        with_snap=(not is_pc), emit_pc=is_pc, zero_loop_wdb=is_zl,
+                        with_snap=(not is_pc and not is_pcp_t),
+                        emit_pc=is_pc,
+                        emit_pc_pack=is_pcp_t,
+                        zero_loop_wdb=is_zl,
                         x_in=xt, w_decay_beta=wdbt,
                     )
                     to_eval.append(res_512[0])
-                    if is_pc and snap_t == 2:
+                    if is_pcp_t and not pcp_rb_warmed:
+                        pcp_rb_warmed = True
+                        rb_ss, rb_cs = gdp_rollback_pc_pack_192(res_512[3], ss, cs, pt_qg, 1)
+                        to_eval.extend([rb_ss, rb_cs])
+                    elif is_pc and snap_t == 2:
                         to_eval.append(gdp_rollback_postconv_192(res_512[4], res_512[5], res_512[6], ss, 1))
             elif mega_mode == "v4_pc":
                 for snap_t in range(2, max_snap_t + 1):

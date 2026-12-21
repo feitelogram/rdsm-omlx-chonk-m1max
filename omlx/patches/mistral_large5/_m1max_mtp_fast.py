@@ -105,6 +105,12 @@ def refresh_mtp_fast_env() -> dict[str, Any]:
         "no",
         "off",
     )
+    mtp_last_row_n1 = os.environ.get("OMLX_M1MAX_MTP_LAST_ROW_N1", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
     mtp_copy_skip = os.environ.get("OMLX_M1MAX_MTP_COPY_SKIP", "1").strip().lower() not in (
         "0",
         "false",
@@ -128,6 +134,7 @@ def refresh_mtp_fast_env() -> dict[str, Any]:
             "compile_draft_head": compile_draft_head,
             "compile_verify_minp": compile_verify_minp,
             "mtp_last_row": mtp_last_row,
+            "mtp_last_row_n1": mtp_last_row_n1,
             "mtp_copy_skip": mtp_copy_skip,
             "topp_fast": topp_fast,
         }
@@ -1515,10 +1522,14 @@ def _get_mtp_fold_hooks() -> dict[str, Any]:
     if _MTP_FOLD_HOOKS_LOADED:
         return _MTP_FOLD_HOOKS
     _MTP_FOLD_HOOKS_LOADED = True
-    for mod_name in (
-        "omlx.patches.mistral_large5._m1max_mtp_pipeline",
-        "_m1max_mtp_pipeline",
-    ):
+    # Prefer our own sibling module first (matches installed package OR standalone staging dir!)
+    pkg = __package__
+    candidates = (
+        (f"{pkg}._m1max_mtp_pipeline", "_m1max_mtp_pipeline")
+        if pkg
+        else ("_m1max_mtp_pipeline", "omlx.patches.mistral_large5._m1max_mtp_pipeline")
+    )
+    for mod_name in candidates:
         try:
             mod = __import__(mod_name, fromlist=["*"])
         except Exception:
@@ -1533,7 +1544,7 @@ def _get_mtp_fold_hooks() -> dict[str, Any]:
 
 
 def register_symq_kernels(*, symq2_fn: Any = None, symq1_fn: Any = None) -> None:
-    """Optional hook for external G13-tuned SymQ2/SymQ1+bmax kernels (e.g. from _m1max_q8_kernels).
+    """Optional hook for external G13-tuned SymQ2/SymQ1+bmax kernels (e.g. from @kernel-gemv).
 
     Each callable has signature ``(x_1d, w_packed, scales, vocab_size, dims) -> (logits_bf16, bmax_f32)``.
     """
@@ -3165,26 +3176,30 @@ class MistralCoarseDraftHead:
     def hidden(self, hidden_states: mx.array, tokens: mx.array, cache: Any):
         """Compatible with ``batch_generator._CoarseDraftHead.hidden``.
 
-        W18-MTP-LASTROW: When ``tokens.shape[1] >= 2`` and ``cache`` is present on
-        a 1-layer MTP (NemoChonk), routes automatically through ``mtp_fold_last_row_only``
-        (updates KV + indexer caches bit-identically on all ``n`` rows while running Q,
-        SparseMQA, ``o_proj``, and compiled M=1 MoE ONLY on row ``-1`` -> 0.00e+00 exact!).
+        W18-MTP-LASTROW + W21-3 Unified ``CompiledMTPLastRowFold(n = 1..16)``:
+        When ``cache`` is present on a 1-layer MTP (NemoChonk), routes BOTH:
+        - ``n >= 2`` accepted-draft folds (KV/indexer on all ``n`` rows; Q, SparseMQA,
+          ``o_proj``, compiled M=1 MoE ONLY on row ``-1``), AND
+        - ``n == 1`` folds (``m == 0`` cycles AND every ``j >= 1`` speculative draft chain
+          step, using unsplit 1-matmul ``qkv_proj`` + shared compiled M=1 epilogue!)
+        through ``mtp_fold_last_row_only`` (``0.00e+00`` bit-exact, 0 caller edits!).
         """
         if self.draft_embed is not None:
             inputs_embeds = self.draft_embed(tokens)
         else:
             inputs_embeds = self.lang.model.embed_tokens(tokens)
-        if (
-            cache is not None
-            and inputs_embeds.ndim == 3
-            and int(inputs_embeds.shape[1]) >= 2
-            and _hot_env().get("mtp_last_row", True)
-        ):
-            fold_fn = _get_mtp_fold_hooks().get("mtp_fold_last_row_only")
-            if fold_fn is not None:
-                fast_h = fold_fn(self.mtp, inputs_embeds, hidden_states, cache)
-                if fast_h is not None:
-                    return fast_h, fast_h
+        if cache is not None and inputs_embeds.ndim == 3:
+            seq_len = int(inputs_embeds.shape[1])
+            env = _hot_env()
+            use_fast = env.get("mtp_last_row", True) and (
+                seq_len >= 2 or (seq_len == 1 and env.get("mtp_last_row_n1", True))
+            )
+            if use_fast:
+                fold_fn = _get_mtp_fold_hooks().get("mtp_fold_last_row_only")
+                if fold_fn is not None:
+                    fast_h = fold_fn(self.mtp, inputs_embeds, hidden_states, cache)
+                    if fast_h is not None:
+                        return fast_h, fast_h
         out_h = self.mtp(inputs_embeds, hidden_states, cache=cache)
         return out_h, out_h
 

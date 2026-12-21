@@ -243,12 +243,16 @@ def _install_c10_g13_prefill_linears(lang):
             # Wave 16 real M1 Max G13 cold-DRAM winners (task-3550): oMLX m1_verify_qmv
             # beats stock & C17 across ALL trunk projections at M=2,3 (-1.15..-1.25 ms/cyc)
             # and Q8 gdp_oproj / dsa_oproj at M=4!
+            # C25b: 100% exact-FP32 accum M1 Max G13 cold-DRAM winners (0 hacc, M=1 pure bf16 -> 0 PPL drift!):
+            # 32L Q4 gdp_wqkv [18432,3072]: M=2,3,4 m1_h2c_r4 (3.43/4.20/5.12ms vs 5.09/5.73/5.68ms stk!)
+            # 28L Q4 shared_w2 [3072,4096]: M=2,3 m1_h2c_r4 (zero-cast from shared_w1+cr fp16!)
+            # 32L Q8 gdp.o_proj [3072,1536]: M=2,3 m1_qmv (0.86/1.07ms bf16!)
             (18432, 3072, 4): {
                 2: "m1_qmv" if os.environ.get("OMLX_W16_Q4_QH16", "1") == "0" else "m1_h2c_r4",
-                3: "m1_qmv" if os.environ.get("OMLX_W16_Q4_QH16", "1") == "0" else "m1_h2c_r4_s4",
+                3: "m1_qmv" if os.environ.get("OMLX_W16_Q4_QH16", "1") == "0" else "m1_h2c_r4",
             },
-            (3072, 4096, 4): {2: "m1_h2c_r4_s4", 3: "m1_h2c_r4_s4"},
-            (3072, 1536, 8): {3: "m1_qmv"},
+            (3072, 4096, 4): {2: "m1_h2c_r4", 3: "m1_h2c_r4"},
+            (3072, 1536, 8): {2: "m1_qmv", 3: "m1_qmv"},
             (512, 3072, 8): {3: "m1_qmv", 4: "m1_qmv", 5: "m1_qmv"},
             (3072, 12288, 8): {2: "m1_v8_r4_qdot", 3: "m1_v8_r4_qdot", 4: "m1_qmv"},
             (4608, 3072, 8): {2: "m1_qmv", 3: "m1_v8_r4_qdot", 4: "m1_qmv"},
@@ -283,7 +287,20 @@ def _maybe_repack_switch_mlp_w2_col(sw) -> bool:
     w1 = getattr(sw, "w1", None)
     if w1 is None or getattr(w1, "weight", None) is None or int(w1.weight.shape[1]) < 256:
         return False
-    return bool(repack_switch_mlp_w2_col_major(sw))
+    _pack_w1_lossless = os.environ.get("OMLX_M1MAX_LOSSLESS_SCALES", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+    _pack_w2_lossless = os.environ.get("OMLX_M1MAX_LOSSLESS_W2_SCALES", "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    return bool(
+        repack_switch_mlp_w2_col_major(
+            sw,
+            pack_w1_scales_s2=_pack_w1_lossless,
+            pack_scales_s2=_pack_w2_lossless,
+            pack_scales_s4=_pack_w2_lossless,
+        )
+    )
 
 
 def _is_trunk_q8_enabled() -> bool:
@@ -312,6 +329,44 @@ def _get_trunk_q4_groups() -> str:
     if val.lower() in ("0", "false", "no", "off", "none"):
         return ""
     return val
+
+
+def _maybe_install_swift_lora(model: Model) -> None:
+    """Install opt-in Track C [THINK]-gated L32..L39 + readout Swift LoRA if configured via env."""
+    _swift_lora_path = os.environ.get("OMLX_M1MAX_SWIFT_LORA_PATH", "").strip()
+    if not _swift_lora_path:
+        return
+    try:
+        from ._m1max_swift_lora import install_swift_lora_on_model
+
+        _sl_scale_env = os.environ.get("OMLX_M1MAX_SWIFT_LORA_SCALE", "").strip()
+        _sl_scale = float(_sl_scale_env) if _sl_scale_env else None
+        _sl_to_env = os.environ.get("OMLX_M1MAX_SWIFT_LORA_THINK_ONLY", "").strip().lower()
+        _sl_think_only = (
+            None
+            if not _sl_to_env
+            else (_sl_to_env not in ("0", "false", "no", "off"))
+        )
+        _sl_ctrl = install_swift_lora_on_model(
+            model.language_model.model,
+            _swift_lora_path,
+            scale=_sl_scale,
+            think_only=_sl_think_only,
+            enabled=True,
+        )
+        logger.info(
+            "Track C SwiftLoRA active: path=%s layers=%s rank=%d/%d scale=%.3f think_only=%s resident=%.2f MiB fp=%s",
+            _swift_lora_path,
+            list(_sl_ctrl.pack.config.layers),
+            _sl_ctrl.pack.config.rank,
+            _sl_ctrl.pack.config.readout_rank,
+            _sl_ctrl.scale,
+            _sl_ctrl.think_only,
+            _sl_ctrl.pack.resident_bytes / (1024.0 * 1024.0),
+            _sl_ctrl.pack.config.fingerprint,
+        )
+    except Exception as _sl_exc:
+        logger.warning("Failed to load Track C SwiftLoRA %s: %s", _swift_lora_path, _sl_exc)
 
 
 def _apply_m1max_c3_optimizations(model: Model, config: ModelConfig) -> None:
@@ -347,7 +402,7 @@ def _apply_m1max_c3_optimizations(model: Model, config: ModelConfig) -> None:
     )
     warmup_m1max_bf16_kernels()
     if _is_trunk_q8_enabled():
-        warmup_m1max_q8_kernels(include_per_m=True, include_w11_mtp=True, include_w12=True, include_w16=True, include_w17=True, include_w18=True)
+        warmup_m1max_q8_kernels(include_per_m=True, include_w11_mtp=True, include_w12=True, include_w16=True, include_w17=True, include_w18=True, include_head_bmax=True, include_w19=True, include_w21=True, include_c26=True)
         try:
             from omlx.patches.m1_verify_qmv import m1_qmm as _m1_qmm_warm
             _wq4, _s4, _b4 = mx.quantize(mx.zeros((64, 512), dtype=mx.bfloat16), group_size=64, bits=4)
@@ -368,6 +423,21 @@ def _apply_m1max_c3_optimizations(model: Model, config: ModelConfig) -> None:
         hidden_size=int(text.hidden_size),
         num_streams=int(text.num_residual_streams),
     )
+    try:
+        from ._m1max_wideres_kernels import wide_write_and_read_normed_v8, wide_write_and_read2_normed_v8
+        _hs = int(text.hidden_size)
+        _ns = int(text.num_residual_streams)
+        _s = mx.zeros((1, 2, _ns, _hs), dtype=mx.bfloat16)
+        _u = mx.zeros((1, 2, _hs), dtype=mx.bfloat16)
+        _lg = mx.zeros((_ns,), dtype=mx.float32)
+        _nw = mx.ones((_hs,), dtype=mx.bfloat16)
+        mx.eval(
+            *wide_write_and_read_normed_v8(_s, _u, _lg, _lg, 0.1, _lg, _nw, 1e-5, out_dtype=mx.float16),
+            *wide_write_and_read2_normed_v8(_s, _u, _lg, _lg, 0.1, _lg, _nw, _lg, _nw, 1e-5, out1_dtype=mx.float16, out2_dtype=mx.float16),
+            *wide_write_and_read2_normed_v8(_s, _u, _lg, _lg, 0.1, _lg, _nw, _lg, _nw, 1e-5, out1_dtype=mx.bfloat16, out2_dtype=mx.float16),
+        )
+    except Exception:
+        pass
     warmup_m1max_gdp_kernels(
         num_heads=int(text.linear_num_value_heads),
         dtype=mx.bfloat16,
@@ -755,6 +825,7 @@ def _load_raw_mistral_release(
             depth_fixed=is_mtp_depth_fixed(),
         )
         _apply_m1max_c3_optimizations(model, config)
+        _maybe_install_swift_lora(model)
         processor = load_processor(model_path, trust_remote_code=trust_remote_code)
         logger.info(
             "Loaded raw Mistral Large 5 release (vision=%s, mtp=%s, offload=%s, paged_embed=%s, trunk_q8=%s, active=%.2f GiB)",
@@ -900,6 +971,7 @@ def load(
                 if _sw is not None:
                     _maybe_repack_switch_mlp_w2_col(_sw)
         _apply_m1max_c3_optimizations(model, config)
+        _maybe_install_swift_lora(model)
 
         processor = load_processor(model_path, trust_remote_code=trust_remote_code)
         return model, processor

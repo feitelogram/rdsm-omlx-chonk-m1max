@@ -60,9 +60,9 @@ _ENV_K_TOPK_RADIX = b"OMLX_M1MAX_TOPK_RADIX"
 _VALID_INDEXER_PREFILL_MODES = frozenset(("v4", "v4_256", "v2b"))
 _DEFAULT_INDEXER_PREFILL_MODE = "v4"
 _VALID_TOPK_RADICES = frozenset(("auto", "11_5_1b", "10_6_1b", "10_6", "11_5", "8_8"))
-# Wave 18.5 G13-verified default: `"auto"` routes `11_5_1b` (8.14 KiB = 3 TGs/core on G13,
-# 0 bank-sum loop, 32-bkt 1-warp Pass 2) on decode `kv<=8192` and `8_8` on prefill / `kv>8192`;
-# override anytime via OMLX_M1MAX_TOPK_RADIX=11_5_1b|10_6_1b|10_6|11_5|8_8|auto.
+# Wave 18.5/20 G13-verified default: `"10_6_1b"` (4.14 KiB = 4 TGs/core MAX G13 occupancy,
+# 1.13x 4K prefill & 1.04x decode shipped in C20!); override anytime via
+# OMLX_M1MAX_TOPK_RADIX=10_6_1b|11_5_1b|10_6|11_5|8_8|auto.
 _DEFAULT_TOPK_RADIX = "10_6_1b"
 _VALID_SPARSE_MQA_VARIANTS = frozenset(("256t", "256t_ores", "128t", "bn64", "bn64_f16", "bn64_f32_ores"))
 # Wave 14/15 G13-verified default: pure FP32 `simdgroup_float8x8` O-resident (`bn64_f32_ores`);
@@ -217,7 +217,7 @@ def _get_sparse_mqa_decode_variant(q_len: int) -> str:
             v = raw_s.strip().lower()
             if v in _VALID_SPARSE_MQA_VARIANTS:
                 return v
-    return "256t_ores" if q_len in (3, 4) else "bn64"
+    return "256t_ores" if 3 <= q_len <= 5 else "bn64"
 
 
 def _get_topk_radix_default() -> str:
@@ -3956,6 +3956,7 @@ def sparse_mqa_inplace(
     n_splits: int | None = None,
     variant: str | None = None,
     out_layout: str = "bhld",
+    out_dtype: mx.Dtype | None = None,
 ) -> mx.array:
     """Zero-copy non-NAX hardware-MMA (`simdgroup_float8x8`) in-place Sparse-MQA (`H=16, D=256`).
 
@@ -4013,20 +4014,25 @@ def sparse_mqa_inplace(
         elif bl >= 9:
             splits = 2
         elif bl >= 5:
+            default_l5 = 16 if tile_n == 32 else 4
             splits = (
-                _env_pos_int("OMLX_M1MAX_SPARSE_MQA_SPLITS_L5", _ENV_K_MQA_SP_L5, 4)
+                _env_pos_int("OMLX_M1MAX_SPARSE_MQA_SPLITS_L5", _ENV_K_MQA_SP_L5, default_l5)
                 if bl == 5
                 else 4
             )
         elif bl >= 3:
             if bl == 3:
-                splits = _env_pos_int("OMLX_M1MAX_SPARSE_MQA_SPLITS_L3", _ENV_K_MQA_SP_L3, 8)
+                # Wave 19 (`#351` Forensic Catch #1 fix): `256t_ores`/`256t` (tile_n=32, 2 TGs/core = 64 slots)
+                # MUST use `splits=16` (`3*16 = 48` TGs) — NOT `8` (`24` TGs, 8 idle cores -> +1.00ms regression!).
+                default_l3 = 16 if tile_n == 32 else 8
+                splits = _env_pos_int("OMLX_M1MAX_SPARSE_MQA_SPLITS_L3", _ENV_K_MQA_SP_L3, default_l3)
             else:
                 # W16 G13: 256t/128t (15.1 KiB = 2 TGs/core -> 64 slots) hits 0.85ms at L=4 with splits=16!
                 default_l4 = 16 if tile_n == 32 else 8
                 splits = _env_pos_int("OMLX_M1MAX_SPARSE_MQA_SPLITS_L4", _ENV_K_MQA_SP_L4, default_l4)
         elif bl == 2:
-            splits = _env_pos_int("OMLX_M1MAX_SPARSE_MQA_SPLITS_L2", _ENV_K_MQA_SP_L2, 16)
+            default_l2 = 32 if tile_n == 32 else 16
+            splits = _env_pos_int("OMLX_M1MAX_SPARSE_MQA_SPLITS_L2", _ENV_K_MQA_SP_L2, default_l2)
         else:
             splits = 32
         splits = max(1, min(splits, (topk + tile_n - 1) // tile_n))
@@ -4036,6 +4042,7 @@ def sparse_mqa_inplace(
     params = _get_mqa_params_arr(off, splits)
     tg_x = 128 if variant == "128t" else 256
     q_dt = queries.dtype
+    out_dt = q_dt if out_dtype is None else out_dtype
 
     if splits == 1:
         if variant == "bn64":
@@ -4058,7 +4065,7 @@ def sparse_mqa_inplace(
             output_shapes=[out_shape],
             output_dtypes=[q_dt],
         )
-        return out
+        return out if out_dt == q_dt else out.astype(out_dt)
 
     if variant in ("bn64_f32_ores", "256t_ores"):
         kern_direct = (
@@ -4076,11 +4083,11 @@ def sparse_mqa_inplace(
         )
         (out,) = _get_sparse_mqa_merge_direct_kernel()(
             inputs=[part_o, part_ml, _get_int1_arr(q_len)],
-            template=[("T_IO", q_dt), ("OUT_BLHD", is_blhd)],
+            template=[("T_IO", out_dt), ("OUT_BLHD", is_blhd)],
             grid=(32, 16, bl),
             threadgroup=(32, 1, 1),
             output_shapes=[out_shape],
-            output_dtypes=[q_dt],
+            output_dtypes=[out_dt],
         )
         return out
 
@@ -4105,11 +4112,11 @@ def sparse_mqa_inplace(
     )
     (out,) = _get_sparse_mqa_merge_kernel()(
         inputs=[part_o, part_ml, _get_int1_arr(q_len)],
-        template=[("T_IO", q_dt), ("OUT_BLHD", is_blhd)],
+        template=[("T_IO", out_dt), ("OUT_BLHD", is_blhd)],
         grid=(32, 16, bl),
         threadgroup=(32, 1, 1),
         output_shapes=[out_shape],
-        output_dtypes=[q_dt],
+        output_dtypes=[out_dt],
     )
     return out
 
@@ -4681,10 +4688,11 @@ def project_dsa_qkv_ik_w_fused(
     )
 
     if mode == 3:
-        if use_skinny and m_main.dtype == mx.bfloat16:
-            proj = skinny_linear_fn(x, m_main)
+        x_m = x if x.dtype == m_main.dtype else x.astype(m_main.dtype)
+        if use_skinny and m_main.dtype == mx.bfloat16 and x_m.dtype == mx.bfloat16:
+            proj = skinny_linear_fn(x_m, m_main)
         else:
-            proj = mx.matmul(x, m_main_t)
+            proj = mx.matmul(x_m, m_main_t)
         qkv = proj[..., :qkv_size]
         if ik_dim == 128 and proj.shape[-1] == qkv_size + 132:
             ik_normed, idx_weights = dsa_ik_norm_and_weights_fused(
@@ -4696,14 +4704,23 @@ def project_dsa_qkv_ik_w_fused(
             ik_normed = k_norm(ik_raw).reshape(batch, 1, q_len, ik_dim)
             idx_weights = w_raw.astype(mx.float32) * weights_scale
     else:
+        # W19-FP16-NORM-FEED: feed native `float16` `x` straight into Q8 `qkv_proj` (`plans_f16`),
+        # while matching BF16 weight dtype on tiny `[132, 3072]` `ik_w` (0 silent float32 promotion!).
         if q8_linear_fn is not None and 2 <= rows <= 6 and mx.default_device() == mx.gpu:
             qkv = q8_linear_fn(x, m_main)
         else:
             qkv = m_main(x)
-        if use_skinny and m_ik_w.dtype == mx.bfloat16:
-            ik_w = skinny_linear_fn(x, m_ik_w)
+        x_ik = x if x.dtype == m_ik_w.dtype else x.astype(m_ik_w.dtype)
+        if (
+            skinny_linear_fn is not None
+            and 2 <= rows <= 6
+            and x_ik.dtype == mx.bfloat16
+            and m_ik_w.dtype == mx.bfloat16
+            and mx.default_device() == mx.gpu
+        ):
+            ik_w = skinny_linear_fn(x_ik, m_ik_w)
         else:
-            ik_w = mx.matmul(x, m_ik_w_t)
+            ik_w = mx.matmul(x_ik, m_ik_w_t)
         if ik_dim == 128 and ik_w.shape[-1] == 132:
             ik_normed, idx_weights = dsa_ik_norm_and_weights_fused(
                 ik_w, k_norm, weights_scale, col_offset=0
@@ -4777,11 +4794,22 @@ def dsa_pre_proj_static(
             attn, x, skinny_linear_fn=skinny_linear_fn, q8_linear_fn=q8_linear_fn
         )
         if ik_normed is None:
-            ik_normed = idx.k_norm(idx.wk(x)).reshape(batch, 1, q_len, idx.head_dim)
+            wk_w = getattr(idx.wk, "weight", None)
+            x_wk = x if (wk_w is None or _is_quantized_linear(idx.wk) or x.dtype == wk_w.dtype) else x.astype(wk_w.dtype)
+            ik_normed = idx.k_norm(idx.wk(x_wk)).reshape(batch, 1, q_len, idx.head_dim)
         if idx_weights is None:
-            idx_weights = idx.weights_proj(x).astype(mx.float32) * idx.weights_scale
+            wp_w = getattr(idx.weights_proj, "weight", None)
+            x_wp = x if (wp_w is None or _is_quantized_linear(idx.weights_proj) or x.dtype == wp_w.dtype) else x.astype(wp_w.dtype)
+            idx_weights = idx.weights_proj(x_wp).astype(mx.float32) * idx.weights_scale
         if want_idx_q:
-            idx_q = idx.wq_b(idx.q_input_norm(x)).reshape(batch, q_len, idx.n_heads, idx.head_dim)
+            qn_w = getattr(idx.q_input_norm, "weight", None)
+            x_qn = x if (qn_w is None or x.dtype == qn_w.dtype) else x.astype(qn_w.dtype)
+            q_in = idx.q_input_norm(x_qn)
+            if x.dtype == mx.float16 and _is_quantized_linear(idx.wq_b):
+                q_in = q_in.astype(mx.float16)
+            idx_q = idx.wq_b(q_in).reshape(batch, q_len, idx.n_heads, idx.head_dim)
+            if idx_q.dtype != ik_normed.dtype:
+                idx_q = idx_q.astype(ik_normed.dtype)
             return (queries, keys, values, ik_normed, idx_weights, idx_q)
         return (queries, keys, values, ik_normed, idx_weights)
 
@@ -4803,6 +4831,7 @@ def dsa_dynamic_core_from_preproj(
     mask: Any | None = None,
     shared_topk_idx: mx.array | None = None,
     x_fallback: mx.array | None = None,
+    out_dtype: mx.Dtype | None = None,
 ) -> tuple[mx.array, mx.array | None]:
     """Minimal dynamic-`kv_len` DSA core consuming `dsa_pre_proj_static` outputs (`W18-DSA-COMPILE`).
 
@@ -4908,6 +4937,7 @@ def dsa_dynamic_core_from_preproj(
                 attn.scale,
                 variant=var,
                 out_layout="blhd",
+                out_dtype=out_dtype,
             )
             return attn_out_blhd, topk_idx
         out_bhld = attn._sparse_mqa(queries, keys, values, topk_idx, mask)
@@ -4917,6 +4947,8 @@ def dsa_dynamic_core_from_preproj(
         )
 
     attn_out_blhd = out_bhld.transpose(0, 2, 1, 3).reshape(batch, q_len, num_heads * attn.v_head_dim)
+    if out_dtype is not None and attn_out_blhd.dtype != out_dtype:
+        attn_out_blhd = attn_out_blhd.astype(out_dtype)
     return attn_out_blhd, topk_idx
 
 

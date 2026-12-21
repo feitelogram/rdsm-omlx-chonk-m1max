@@ -342,6 +342,40 @@ class MistralLarge5Model(nn.Module):
             (i for i, spec in enumerate(self.specs) if spec.is_linear_attention),
             None,
         )
+        self._m1max_steering_controller: Any | None = None
+        self._m1max_swift_lora_controller: Any | None = None
+        _steer_path = os.environ.get("OMLX_M1MAX_THINKING_STEER_PATH", "").strip()
+        if _steer_path and config.hidden_size >= 256:
+            try:
+                from ._m1max_wide_residual_steering import (
+                    SteeringGateSchedule,
+                    SteeringVectorBundle,
+                    WideResidualSteeringController,
+                )
+
+                _bundle = SteeringVectorBundle.load(_steer_path)
+                _alpha_env = os.environ.get("OMLX_M1MAX_THINKING_STEER_ALPHA", "").strip()
+                _alpha = float(_alpha_env) if _alpha_env else float(_bundle.metadata.default_alpha)
+                _rs_env = os.environ.get("OMLX_M1MAX_THINKING_STEER_RAMP_START", "").strip()
+                _re_env = os.environ.get("OMLX_M1MAX_THINKING_STEER_RAMP_END", "").strip()
+                _sched = SteeringGateSchedule(
+                    base_alpha=_alpha,
+                    ramp_start_tokens=int(_rs_env) if _rs_env else 48,
+                    ramp_end_tokens=int(_re_env) if _re_env else 192,
+                    max_alpha=max(2.0, _alpha + 0.50),
+                )
+                self._m1max_steering_controller = WideResidualSteeringController(
+                    _bundle, _sched, enabled=True
+                )
+                logger.info(
+                    "Track B WideResidualSteering active: path=%s layers=%s alpha=%.3f resident=%.1f KiB",
+                    _steer_path,
+                    list(_bundle.metadata.layers),
+                    _alpha,
+                    _bundle.resident_bytes / 1024.0,
+                )
+            except Exception as _exc:
+                logger.warning("Failed to load Track B steering adapter %s: %s", _steer_path, _exc)
 
     def __call__(
         self,
@@ -387,10 +421,11 @@ class MistralLarge5Model(nn.Module):
             and (h.shape[-1] % 8) == 0
             and len(self.layers) > 0
         )
+        _lora_ctrl = getattr(self, "_m1max_swift_lora_controller", None)
         with _prefill_cache_scope() if prefill_cache_scoped else nullcontext():
             if use_fused_wideres:
                 if prefill_backpressure:
-                    return run_wide_residual_layers_fused(
+                    out_h = run_wide_residual_layers_fused(
                         self.layers,
                         layer_caches,
                         streams,
@@ -403,7 +438,10 @@ class MistralLarge5Model(nn.Module):
                         prefill_backpressure_stride=2,
                         wide_read2_fn=wide_read2_rms_norm,
                     )
-                return run_wide_residual_layers_compiled(
+                    if _lora_ctrl is not None and _lora_ctrl.enabled:
+                        out_h = _lora_ctrl.apply_readout(out_h)
+                    return out_h
+                out_h = run_wide_residual_layers_compiled(
                     self.layers,
                     layer_caches,
                     streams,
@@ -413,11 +451,16 @@ class MistralLarge5Model(nn.Module):
                     fa_mask=fa_mask,
                     gdn_sink=gdn_sink,
                     prefill_backpressure=False,
+                    steering_controller=getattr(self, "_m1max_steering_controller", None),
+                    swift_lora_controller=_lora_ctrl,
                     wide_read2_fn=wide_read2_rms_norm,
                     write_read1_fn=wide_write_and_read_normed_v8,
                     write_read2_fn=wide_write_and_read2_normed_v8,
                     write_final_fn=wide_write_and_final_norm_v8,
                 )
+                if _lora_ctrl is not None and _lora_ctrl.enabled:
+                    out_h = _lora_ctrl.apply_readout(out_h)
+                return out_h
             shared_topk: mx.array | None = None
             lagged: mx.array | None = None
             for layer, layer_cache in zip(self.layers, layer_caches):
@@ -437,7 +480,10 @@ class MistralLarge5Model(nn.Module):
             if lagged is not None:
                 mx.eval(lagged)
 
-        return self.wide_residual_readout.read_normed(streams, self.norm)
+        out_h = self.wide_residual_readout.read_normed(streams, self.norm)
+        if _lora_ctrl is not None and _lora_ctrl.enabled:
+            out_h = _lora_ctrl.apply_readout(out_h)
+        return out_h
 
 
 class LanguageModel(nn.Module):
@@ -570,21 +616,46 @@ class LanguageModel(nn.Module):
             ):
                 if is_q8_affine_linear(head) and self.config.hidden_size >= 256:
                     _n_rows_h = h.shape[0] * h.shape[1] if h.ndim == 3 else h.shape[0]
+                    # C25b: exact-FP32 p16_r2_fpre (M=1..3: 334-340 GB/s, 1.4e-6) + r4_fpre_sp (M=4..5: 309-331 GB/s).
+                    # Keep M=1 input in bfloat16 for bit-identical PPL; fp16 x on M=2..5!
+                    _w21_head_per_m = {
+                        1: "p16_r2_fpre_bfu4",
+                        2: "p16_r2_fpre_bfu4",
+                        3: "p16_r2_fpre",
+                        4: "r4_fpre_sp",
+                        5: "r4_fpre_sp",
+                    }
+                    _h_head = (
+                        h.astype(mx.float16)
+                        if (
+                            h.dtype == mx.bfloat16
+                            and 2 <= _n_rows_h <= 5
+                            and os.environ.get("OMLX_M1MAX_HEAD_FP16_X", "0") == "1"
+                        )
+                        else h
+                    )
                     if (
                         2 <= _n_rows_h <= 5
                         and os.environ.get("OMLX_M1MAX_HEAD_BMAX", "1") != "0"
                     ):
                         _logits, _head_bmax = q8_decode_head(
-                            h,
+                            _h_head,
                             head.weight,
                             head.scales,
                             head.biases,
+                            per_m_variants=_w21_head_per_m,
                             return_bmax=True,
                             bmax_block_size=32,
                         )
                         register_head_bmax(_logits, _head_bmax)
                         return _logits
-                    return q8_decode_head(h, head.weight, head.scales, head.biases)
+                    return q8_decode_head(
+                        _h_head,
+                        head.weight,
+                        head.scales,
+                        head.biases,
+                        per_m_variants=_w21_head_per_m,
+                    )
                 if (
                     type(head) is nn.Linear
                     and head.weight.dtype == mx.bfloat16

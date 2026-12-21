@@ -467,7 +467,9 @@ def test_w7_stochastic_context_copy_200k_monte_carlo_zero_bias():
     assert tv < max(0.0025, 1.55 * e_tv)
 
 
-def test_w7_stochastic_context_copy_1edit_warm_reentry_and_swe_vs_prose():
+def test_w7_stochastic_context_copy_1edit_warm_reentry_and_swe_vs_prose(monkeypatch):
+    monkeypatch.setenv("OMLX_M1MAX_SAM_COPY", "0")
+    monkeypatch.setenv("OMLX_M1MAX_SAM_MAX_COPY", "7")
     """Verify 1-edit (sub/ins/del) cold bridge, warm proximity re-entry, SWE gains, & 0 prose loss."""
     # 1. Unit-test exact 1-edit bridge (sub, ins \n->\n\n, del) & warm proximity re-entry
     base_seq = list(range(100, 140))  # 40-token prompt code block
